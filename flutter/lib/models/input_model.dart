@@ -10,6 +10,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/main.dart';
+import 'package:flutter_hbb/utils/ios_pointer_lock.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:get/get.dart';
 
@@ -1616,6 +1617,7 @@ class InputModel {
   }
 
   void onPointHoverImage(PointerHoverEvent e) {
+    if (isIOS && IosPointerLock.instance.isLocked.value) return;
     _stopFling = true;
     if (isViewOnly && !showMyCursor) return;
     if (e.kind != ui.PointerDeviceKind.mouse) return;
@@ -1820,6 +1822,7 @@ class InputModel {
   /// of a recent mouse event (iOS Magic Mouse issue).
   bool shouldIgnoreTouchTap(ui.Offset pos) {
     if (!isIOS) return false;
+    if (IosPointerLock.instance.isLocked.value) return false;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final dt = nowMs - _lastMouseDownTimeMs;
     final distance = (_lastMouseDownPos - pos).distance;
@@ -1843,6 +1846,11 @@ class InputModel {
   }
 
   void onPointDownImage(PointerDownEvent e) {
+    if (isIOS &&
+        IosPointerLock.instance.isLocked.value &&
+        e.kind == ui.PointerDeviceKind.mouse) {
+      return;
+    }
     debugPrint("onPointDownImage ${e.kind}");
     _stopFling = true;
     if (isDesktop) _queryOtherWindowCoords = true;
@@ -1888,6 +1896,11 @@ class InputModel {
   }
 
   void onPointUpImage(PointerUpEvent e) {
+    if (isIOS &&
+        IosPointerLock.instance.isLocked.value &&
+        e.kind == ui.PointerDeviceKind.mouse) {
+      return;
+    }
     if (isDesktop) _queryOtherWindowCoords = false;
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
@@ -1911,6 +1924,11 @@ class InputModel {
   }
 
   void onPointMoveImage(PointerMoveEvent e) {
+    if (isIOS &&
+        IosPointerLock.instance.isLocked.value &&
+        e.kind == ui.PointerDeviceKind.mouse) {
+      return;
+    }
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
     if (e.kind != ui.PointerDeviceKind.mouse) return;
@@ -1987,6 +2005,7 @@ class InputModel {
   /// scroll deltas that are independent of cursor position. Games and 3D applications
   /// handle scroll events the same way regardless of mouse mode.
   void onPointerSignalImage(PointerSignalEvent e) {
+    if (isIOS && IosPointerLock.instance.isLocked.value) return;
     if (isViewOnly) return;
     if (isViewCamera) return;
     if (e is PointerScrollEvent) {

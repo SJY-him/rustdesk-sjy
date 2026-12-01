@@ -573,7 +573,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               }
                               return Container(
                                 color: MyTheme.canvasColor,
-                                child: inputModel.isPhysicalMouse.value
+                                child: (inputModel.isPhysicalMouse.value &&
+                                        !(isIOS &&
+                                            IosPointerLock
+                                                .instance.isLocked.value))
                                     ? getBodyForMobile()
                                     : RawTouchGestureDetectorRegion(
                                         child: getBodyForMobile(),

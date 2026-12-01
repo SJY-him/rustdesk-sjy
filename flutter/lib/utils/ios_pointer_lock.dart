@@ -39,6 +39,9 @@ class IosPointerLock {
       final locked = await _channel.invokeMethod<bool>('setInRemoteSession', true);
       if (locked != null) {
         isLocked.value = locked;
+        if (locked) {
+          ffi.inputModel.isPhysicalMouse.value = false;
+        }
       }
     } catch (_) {}
   }
@@ -61,8 +64,12 @@ class IosPointerLock {
       case 'onPointerLockChanged':
         final args = call.arguments as Map<dynamic, dynamic>?;
         if (args != null) {
-          isLocked.value = args['locked'] == true;
+          final locked = args['locked'] == true;
+          isLocked.value = locked;
           hasMouse.value = args['hasMouse'] == true;
+          if (locked) {
+            _activeFfi?.inputModel.isPhysicalMouse.value = false;
+          }
         }
         return null;
 

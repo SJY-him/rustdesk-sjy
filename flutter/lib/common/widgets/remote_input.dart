@@ -120,18 +120,23 @@ class _RawTouchGestureDetectorRegionState
 
   @override
   Widget build(BuildContext context) {
-    if (isMobile &&
-        ffiModel.touchMode &&
-        !ffiModel.isPeerMobile &&
-        !widget.isCamera) {
-      return _DirectTouchSurface(
-        ffi: ffi,
-        child: widget.child,
-      );
-    }
-    return RawGestureDetector(
-      child: widget.child,
-      gestures: makeGestures(context),
+    return AnimatedBuilder(
+      animation: ffiModel,
+      builder: (context, _) {
+        if (isMobile &&
+            ffiModel.touchMode &&
+            !ffiModel.isPeerMobile &&
+            !widget.isCamera) {
+          return _DirectTouchSurface(
+            ffi: ffi,
+            child: widget.child,
+          );
+        }
+        return RawGestureDetector(
+          child: widget.child,
+          gestures: makeGestures(context),
+        );
+      },
     );
   }
 
