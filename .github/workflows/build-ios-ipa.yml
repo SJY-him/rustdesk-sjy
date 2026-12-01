@@ -83,7 +83,15 @@ jobs:
           name: bridge-artifact
           path: ./
 
+      - name: Cache Rust core library (liblibrustdesk.a)
+        id: cache-rust-lib
+        uses: actions/cache@v4
+        with:
+          path: target/aarch64-apple-ios/release/liblibrustdesk.a
+          key: ios-rust-lib-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'src/**', 'libs/**', 'build.rs') }}
+
       - name: Build Rust core library (aarch64-apple-ios)
+        if: steps.cache-rust-lib.outputs.cache-hit != 'true'
         run: |
           rustup target add aarch64-apple-ios
           cargo build --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib

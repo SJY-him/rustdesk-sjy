@@ -19,9 +19,17 @@ class IosPointerLock {
   FFI? _activeFfi;
   final RxBool isLocked = false.obs;
   final RxBool hasMouse = false.obs;
+  final RxBool isUsingTouch = false.obs;
 
   double _scrollRemX = 0;
   double _scrollRemY = 0;
+  int _lastGcScrollMs = 0;
+
+  bool shouldSkipFlutterScroll() {
+    if (!isIOS || !isLocked.value) return false;
+    final dt = DateTime.now().millisecondsSinceEpoch - _lastGcScrollMs;
+    return dt >= 0 && dt < 60;
+  }
 
   void _ensureInitialized() {
     if (_initialized || !isIOS) return;
@@ -83,6 +91,9 @@ class IosPointerLock {
         final dx = (args['dx'] as num?)?.toDouble() ?? 0.0;
         final dy = (args['dy'] as num?)?.toDouble() ?? 0.0;
         if (dx == 0 && dy == 0) return null;
+        if (isUsingTouch.value) {
+          isUsingTouch.value = false;
+        }
         if (ffi.inputModel.relativeMouseMode.value &&
             ffi.inputModel.isRelativeMouseModeSupported) {
           unawaited(ffi.inputModel.sendMobileRelativeMouseMove(dx, dy));
@@ -115,12 +126,24 @@ class IosPointerLock {
         if (args == null) return null;
         final dx = (args['dx'] as num?)?.toDouble() ?? 0.0;
         final dy = (args['dy'] as num?)?.toDouble() ?? 0.0;
-        _scrollRemX += dx * 2.0;
-        _scrollRemY += dy * 2.0;
-        final ix = _scrollRemX.truncate();
-        final iy = _scrollRemY.truncate();
-        _scrollRemX -= ix;
-        _scrollRemY -= iy;
+        if (dx == 0 && dy == 0) return null;
+        _lastGcScrollMs = DateTime.now().millisecondsSinceEpoch;
+        _scrollRemX += dx * 3.0;
+        _scrollRemY += dy * 3.0;
+        var ix = _scrollRemX.truncate();
+        var iy = _scrollRemY.truncate();
+        if (ix == 0 && dx.abs() >= 0.05) {
+          ix = dx > 0 ? 1 : -1;
+          _scrollRemX = 0;
+        } else {
+          _scrollRemX -= ix;
+        }
+        if (iy == 0 && dy.abs() >= 0.05) {
+          iy = dy > 0 ? 1 : -1;
+          _scrollRemY = 0;
+        } else {
+          _scrollRemY -= iy;
+        }
         if (ix != 0 || iy != 0) {
           unawaited(ffi.inputModel.scrollXY(ix, iy));
         }

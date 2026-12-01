@@ -773,7 +773,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             ),
           ];
           if (showCursorPaint) {
-            paints.add(CursorPaint(widget.id));
+            paints.add(Obx(() => (isIOS && IosPointerLock.instance.isUsingTouch.value)
+                ? const SizedBox.shrink()
+                : CursorPaint(widget.id)));
           }
           if (gFFI.ffiModel.touchMode) {
             paints.add(FloatingMouse(

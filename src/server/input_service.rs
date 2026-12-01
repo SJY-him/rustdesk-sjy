@@ -5,7 +5,8 @@ use crate::input::*;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::whiteboard;
 use base::message_proto::{
-    pointer_device_event::Union::TouchEvent, touch_event::Union::ScaleUpdate,
+    pointer_device_event::Union::TouchEvent,
+    touch_event::Union::{PanEnd, PanStart, PanUpdate, ScaleUpdate},
 };
 #[cfg(target_os = "macos")]
 use dispatch::Queue;
@@ -1232,6 +1233,236 @@ fn active_mouse_(_conn: i32) -> bool {
     */
 }
 
+#[cfg(target_os = "windows")]
+mod win_touch {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::Mutex;
+
+    const PT_TOUCH: u32 = 0x0000_0002;
+    const TOUCH_FEEDBACK_DEFAULT: u32 = 0x0000_0001;
+    const TOUCH_FLAG_NONE: u32 = 0x0000_0000;
+    const TOUCH_MASK_CONTACTAREA: u32 = 0x0000_0001;
+    const TOUCH_MASK_ORIENTATION: u32 = 0x0000_0002;
+    const TOUCH_MASK_PRESSURE: u32 = 0x0000_0004;
+
+    const POINTER_FLAG_INRANGE: u32 = 0x0000_0002;
+    const POINTER_FLAG_INCONTACT: u32 = 0x0000_0004;
+    const POINTER_FLAG_DOWN: u32 = 0x0001_0000;
+    const POINTER_FLAG_UPDATE: u32 = 0x0002_0000;
+    const POINTER_FLAG_UP: u32 = 0x0004_0000;
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct PointerInfo {
+        pointer_type: u32,
+        pointer_id: u32,
+        frame_id: u32,
+        pointer_flags: u32,
+        source_device: *mut c_void,
+        hwnd_target: *mut c_void,
+        pt_pixel_location: Point,
+        pt_himetric_location: Point,
+        pt_pixel_location_raw: Point,
+        pt_himetric_location_raw: Point,
+        dw_time: u32,
+        history_count: u32,
+        input_data: i32,
+        dw_key_states: u32,
+        performance_count: u64,
+        button_change_type: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct PointerTouchInfo {
+        pointer_info: PointerInfo,
+        touch_flags: u32,
+        touch_mask: u32,
+        rc_contact: Rect,
+        rc_contact_raw: Rect,
+        orientation: u32,
+        pressure: u32,
+    }
+
+    type InitTouchInjectionFn = unsafe extern "system" fn(u32, u32) -> i32;
+    type InjectTouchInputFn = unsafe extern "system" fn(u32, *const PointerTouchInfo) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    struct TouchState {
+        initialized: bool,
+        active: bool,
+        last_x: i32,
+        last_y: i32,
+        init_fn: Option<InitTouchInjectionFn>,
+        inject_fn: Option<InjectTouchInputFn>,
+        probed: bool,
+    }
+
+    static TOUCH_STATE: Mutex<TouchState> = Mutex::new(TouchState {
+        initialized: false,
+        active: false,
+        last_x: 0,
+        last_y: 0,
+        init_fn: None,
+        inject_fn: None,
+        probed: false,
+    });
+
+    fn make_touch_info(x: i32, y: i32, flags: u32) -> PointerTouchInfo {
+        PointerTouchInfo {
+            pointer_info: PointerInfo {
+                pointer_type: PT_TOUCH,
+                pointer_id: 0,
+                frame_id: 0,
+                pointer_flags: flags,
+                source_device: ptr::null_mut(),
+                hwnd_target: ptr::null_mut(),
+                pt_pixel_location: Point { x, y },
+                pt_himetric_location: Point::default(),
+                pt_pixel_location_raw: Point::default(),
+                pt_himetric_location_raw: Point::default(),
+                dw_time: 0,
+                history_count: 0,
+                input_data: 0,
+                dw_key_states: 0,
+                performance_count: 0,
+                button_change_type: 0,
+            },
+            touch_flags: TOUCH_FLAG_NONE,
+            touch_mask: TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE,
+            rc_contact: Rect {
+                left: x - 2,
+                top: y - 2,
+                right: x + 2,
+                bottom: y + 2,
+            },
+            rc_contact_raw: Rect::default(),
+            orientation: 90,
+            pressure: 512,
+        }
+    }
+
+    fn ensure_loaded(state: &mut TouchState) -> bool {
+        if !state.probed {
+            state.probed = true;
+            unsafe {
+                let h = GetModuleHandleA(b"user32.dll\0".as_ptr());
+                if !h.is_null() {
+                    let p_init = GetProcAddress(h, b"InitializeTouchInjection\0".as_ptr());
+                    let p_inject = GetProcAddress(h, b"InjectTouchInput\0".as_ptr());
+                    if !p_init.is_null() && !p_inject.is_null() {
+                        state.init_fn = Some(std::mem::transmute(p_init));
+                        state.inject_fn = Some(std::mem::transmute(p_inject));
+                    }
+                }
+            }
+        }
+        if !state.initialized {
+            if let Some(init_fn) = state.init_fn {
+                let ok = unsafe { init_fn(10, TOUCH_FEEDBACK_DEFAULT) };
+                if ok != 0 {
+                    state.initialized = true;
+                }
+            }
+        }
+        state.initialized && state.inject_fn.is_some()
+    }
+
+    fn inject_raw(state: &mut TouchState, x: i32, y: i32, flags: u32) -> bool {
+        if !ensure_loaded(state) {
+            return false;
+        }
+        let info = make_touch_info(x, y, flags);
+        let inject_fn = match state.inject_fn {
+            Some(f) => f,
+            None => return false,
+        };
+        let ok = unsafe { inject_fn(1, &info as *const PointerTouchInfo) };
+        if ok != 0 {
+            return true;
+        }
+        // Retry re-initialization once in case the active desktop changed (e.g. UAC/lock screen).
+        if let Some(init_fn) = state.init_fn {
+            if unsafe { init_fn(10, TOUCH_FEEDBACK_DEFAULT) } != 0 {
+                state.initialized = true;
+                return unsafe { inject_fn(1, &info as *const PointerTouchInfo) } != 0;
+            }
+        }
+        false
+    }
+
+    pub fn touch_down(x: i32, y: i32) {
+        crate::platform::windows::try_change_desktop();
+        if let Ok(mut state) = TOUCH_STATE.lock() {
+            if state.active {
+                let (lx, ly) = (state.last_x, state.last_y);
+                let _ = inject_raw(&mut state, lx, ly, POINTER_FLAG_UP);
+                state.active = false;
+            }
+            if inject_raw(
+                &mut state,
+                x,
+                y,
+                POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+            ) {
+                state.active = true;
+                state.last_x = x;
+                state.last_y = y;
+            }
+        }
+    }
+
+    pub fn touch_move(x: i32, y: i32) {
+        crate::platform::windows::try_change_desktop();
+        if let Ok(mut state) = TOUCH_STATE.lock() {
+            let flags = if state.active {
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+            } else {
+                POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+            };
+            if inject_raw(&mut state, x, y, flags) {
+                state.active = true;
+                state.last_x = x;
+                state.last_y = y;
+            }
+        }
+    }
+
+    pub fn touch_up(x: i32, y: i32) {
+        crate::platform::windows::try_change_desktop();
+        if let Ok(mut state) = TOUCH_STATE.lock() {
+            if state.active {
+                let _ = inject_raw(&mut state, x, y, POINTER_FLAG_UP);
+                state.active = false;
+                state.last_x = x;
+                state.last_y = y;
+            }
+        }
+    }
+}
+
 pub fn handle_pointer_(evt: &PointerDeviceEvent, conn: i32) {
     if !active_mouse_(conn) {
         return;
@@ -1246,6 +1477,18 @@ pub fn handle_pointer_(evt: &PointerDeviceEvent, conn: i32) {
             Some(ScaleUpdate(_scale_evt)) => {
                 #[cfg(target_os = "windows")]
                 handle_scale(_scale_evt.scale);
+            }
+            Some(PanStart(_pan_evt)) => {
+                #[cfg(target_os = "windows")]
+                win_touch::touch_down(_pan_evt.x, _pan_evt.y);
+            }
+            Some(PanUpdate(_pan_evt)) => {
+                #[cfg(target_os = "windows")]
+                win_touch::touch_move(_pan_evt.x, _pan_evt.y);
+            }
+            Some(PanEnd(_pan_evt)) => {
+                #[cfg(target_os = "windows")]
+                win_touch::touch_up(_pan_evt.x, _pan_evt.y);
             }
             _ => {}
         },

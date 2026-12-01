@@ -11,6 +11,7 @@ import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/input_model.dart';
+import 'package:flutter_hbb/utils/ios_pointer_lock.dart';
 
 import './gestures.dart';
 
@@ -636,9 +637,29 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
   final Map<int, Offset> _pointers = {};
   int? _primaryPointer;
   Offset _downPos = Offset.zero;
+  Offset _lastNativeTouchRemotePos = Offset.zero;
+  bool _nativeTouchActive = false;
   bool _dragging = false;
   bool _longPressFired = false;
   Timer? _longPressTimer;
+
+  bool get _useNativeWindowsTouch =>
+      ffi.ffiModel.pi.platform == kPeerPlatformWindows &&
+      !inputModel.relativeMouseMode.value;
+
+  void _sendNativeTouch(String type, Offset remotePos) {
+    if (ffi.ffiModel.viewOnly || !ffi.ffiModel.keyboard) return;
+    _lastNativeTouchRemotePos = remotePos;
+    unawaited(bind.sessionSendPointer(
+      sessionId: ffi.sessionId,
+      msg: json.encode(
+        PointerEventToRust(kPointerEventKindTouch, type, {
+          'x': remotePos.dx.round(),
+          'y': remotePos.dy.round(),
+        }).toJson(),
+      ),
+    ));
+  }
 
   bool _twoFingerMode = false;
   bool _twoFingerMoved = false;
@@ -669,6 +690,10 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
 
   void _resetAll({bool releaseLeftIfDragging = false}) {
     _cancelLongPress();
+    if (_nativeTouchActive) {
+      _nativeTouchActive = false;
+      _sendNativeTouch('pan_end', _lastNativeTouchRemotePos);
+    }
     if (releaseLeftIfDragging &&
         _dragging &&
         !inputModel.relativeMouseMode.value) {
@@ -694,10 +719,15 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
       return;
     }
 
+    if (isIOS && !IosPointerLock.instance.isUsingTouch.value) {
+      IosPointerLock.instance.isUsingTouch.value = true;
+    }
+
     _pointers[e.pointer] = e.localPosition;
 
     if (_pointers.length == 1 && !_twoFingerMode) {
-      if (!ffi.cursorModel.isInRemoteRect(e.localPosition)) {
+      final remotePos = ffi.cursorModel.getRemotePosInRect(e.localPosition);
+      if (remotePos == null) {
         _pointers.remove(e.pointer);
         return;
       }
@@ -706,6 +736,13 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
       _dragging = false;
       _longPressFired = false;
       _cancelLongPress();
+
+      if (_useNativeWindowsTouch) {
+        _nativeTouchActive = true;
+        _sendNativeTouch('pan_start', remotePos);
+        return;
+      }
+
       _longPressTimer = Timer(_longPressDuration, () async {
         if (!mounted ||
             _pointers.length != 1 ||
@@ -723,6 +760,10 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
       });
     } else if (_pointers.length == 2) {
       _cancelLongPress();
+      if (_nativeTouchActive) {
+        _nativeTouchActive = false;
+        _sendNativeTouch('pan_end', _lastNativeTouchRemotePos);
+      }
       if (_dragging && !inputModel.relativeMouseMode.value) {
         _dragging = false;
         unawaited(inputModel.sendMouse('up', MouseButtons.left));
@@ -794,6 +835,13 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
     }
 
     if (e.pointer != _primaryPointer || _longPressFired) return;
+    if (_nativeTouchActive) {
+      final remotePos = ffi.cursorModel.getRemotePosInRect(e.localPosition);
+      if (remotePos != null) {
+        _sendNativeTouch('pan_update', remotePos);
+      }
+      return;
+    }
     final movedDist = (e.localPosition - _downPos).distance;
     if (movedDist > _longPressSlop) {
       _cancelLongPress();
@@ -852,6 +900,14 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
 
     if (e.pointer == _primaryPointer) {
       _cancelLongPress();
+      if (_nativeTouchActive) {
+        final remotePos = ffi.cursorModel.getRemotePosInRect(e.localPosition) ??
+            _lastNativeTouchRemotePos;
+        _nativeTouchActive = false;
+        _primaryPointer = null;
+        _sendNativeTouch('pan_end', remotePos);
+        return;
+      }
       final wasDragging = _dragging;
       final wasLongPress = _longPressFired;
       final upPos = e.localPosition;

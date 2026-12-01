@@ -2005,7 +2005,7 @@ class InputModel {
   /// scroll deltas that are independent of cursor position. Games and 3D applications
   /// handle scroll events the same way regardless of mouse mode.
   void onPointerSignalImage(PointerSignalEvent e) {
-    if (isIOS && IosPointerLock.instance.isLocked.value) return;
+    if (isIOS && IosPointerLock.instance.shouldSkipFlutterScroll()) return;
     if (isViewOnly) return;
     if (isViewCamera) return;
     if (e is PointerScrollEvent) {
