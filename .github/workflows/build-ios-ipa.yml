@@ -2,6 +2,15 @@ name: Build Custom iPadOS IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner (use macos-15-intel when arm64 queue is congested)"
+        type: choice
+        default: "macos-15-intel"
+        options:
+          - macos-15-intel
+          - macos-14
+          - macos-latest
 
 env:
   RUST_VERSION: "1.75"
@@ -17,7 +26,7 @@ jobs:
 
   build-ios-ipa:
     name: Build Unsigned iPadOS IPA
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     needs: [generate-bridge]
     steps:
       - name: Export GitHub Actions cache environment variables
