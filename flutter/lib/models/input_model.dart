@@ -845,6 +845,9 @@ class InputModel {
   }
 
   KeyEventResult handleKeyEvent(KeyEvent e) {
+    if (isIOS && IosPointerLock.instance.isHardwareKeyboardCaptured.value) {
+      return KeyEventResult.handled;
+    }
     if (_localFlutterShortcuts.tryDispatch(e)) return KeyEventResult.handled;
     if (isViewOnly) {
       if (isWeb && !isInputSourceFlutter) return KeyEventResult.ignored;
@@ -1236,6 +1239,22 @@ class InputModel {
       }
     }
     return null;
+  }
+
+  /// Forward raw USB HID key events captured by iPadOS GCKeyboard directly,
+  /// bypassing UIKit shortcut interception (Cmd+., Ctrl+Shift+Esc, Alt+Tab, etc.).
+  void handleIosRawHardwareKey(int usbHid, bool down) {
+    if (isViewOnly || isViewCamera || !keyboardPerm) return;
+    if (usbHid == 0xE0 || usbHid == 0xE4) {
+      ctrl = down;
+    } else if (usbHid == 0xE1 || usbHid == 0xE5) {
+      shift = down;
+    } else if (usbHid == 0xE2 || usbHid == 0xE6) {
+      alt = down;
+    } else if (usbHid == 0xE3 || usbHid == 0xE7) {
+      command = down;
+    }
+    newKeyboardMode('', usbHid & 0xFFFF, down, false);
   }
 
   /// Send Key Event

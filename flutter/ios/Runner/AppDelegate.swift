@@ -6,6 +6,7 @@ import GameController
 class RustDeskFlutterViewController: FlutterViewController {
   private var pointerLocked: Bool = false
   private var inRemoteSession: Bool = false
+  var captureHardwareKeyboard: Bool = false
 
   override var prefersPointerLocked: Bool {
     return pointerLocked
@@ -19,12 +20,97 @@ class RustDeskFlutterViewController: FlutterViewController {
     return inRemoteSession
   }
 
-  func updatePointerLock(inSession: Bool, locked: Bool) {
+  override var canBecomeFirstResponder: Bool {
+    return true
+  }
+
+  private lazy var capturedKeyCommands: [UIKeyCommand] = {
+    let pairs: [(String, UIKeyModifierFlags)] = [
+      (".", [.command]),
+      (UIKeyCommand.inputEscape, [.control, .shift]),
+      (UIKeyCommand.inputEscape, [.control]),
+      (UIKeyCommand.inputEscape, [.command]),
+      (UIKeyCommand.inputEscape, []),
+      ("v", [.command]),
+      ("c", [.command]),
+      ("x", [.command]),
+      ("a", [.command]),
+      ("z", [.command]),
+      ("z", [.command, .shift]),
+      ("d", [.command]),
+      ("e", [.command]),
+      ("r", [.command]),
+      ("l", [.command]),
+      (" ", [.command]),
+      ("\t", [.command]),
+      ("\t", [.command, .shift]),
+      ("\t", [.alternate]),
+      ("\t", [.alternate, .shift]),
+    ]
+    return pairs.map { input, flags in
+      let cmd = UIKeyCommand(
+        input: input,
+        modifierFlags: flags,
+        action: #selector(handleCapturedKeyCommand(_:))
+      )
+      if #available(iOS 15.0, *) {
+        cmd.wantsPriorityOverSystemBehavior = true
+      }
+      return cmd
+    }
+  }()
+
+  override var keyCommands: [UIKeyCommand]? {
+    if captureHardwareKeyboard {
+      return capturedKeyCommands
+    }
+    return super.keyCommands
+  }
+
+  @objc private func handleCapturedKeyCommand(_ sender: UIKeyCommand) {
+    // Raw USB HID key events are already forwarded via GCKeyboard.coalesced.
+    // Claiming these commands with wantsPriorityOverSystemBehavior prevents
+    // iPadOS UIKit from hijacking Cmd+. (cancelOperation:), Ctrl+Shift+Esc, etc.
+  }
+
+  override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    if captureHardwareKeyboard {
+      return
+    }
+    super.pressesBegan(presses, with: event)
+  }
+
+  override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    if captureHardwareKeyboard {
+      return
+    }
+    super.pressesChanged(presses, with: event)
+  }
+
+  override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    if captureHardwareKeyboard {
+      return
+    }
+    super.pressesEnded(presses, with: event)
+  }
+
+  override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    if captureHardwareKeyboard {
+      return
+    }
+    super.pressesCancelled(presses, with: event)
+  }
+
+  func updatePointerLock(inSession: Bool, locked: Bool, captureKeyboard: Bool) {
     DispatchQueue.main.async {
       let sessionChanged = self.inRemoteSession != inSession
       let lockChanged = self.pointerLocked != locked
       self.inRemoteSession = inSession
       self.pointerLocked = locked
+      self.captureHardwareKeyboard = captureKeyboard
+      if captureKeyboard && !self.isFirstResponder {
+        self.becomeFirstResponder()
+      }
       if sessionChanged {
         self.setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
         self.setNeedsUpdateOfHomeIndicatorAutoHidden()
@@ -41,7 +127,13 @@ final class IosPointerLockManager {
   private let channel: FlutterMethodChannel
   private var inRemoteSession: Bool = false
   private var isAppActive: Bool = true
+  private var softKeyboardOpen: Bool = false
   private var isLocked: Bool = false
+  private var isKeyboardCaptured: Bool = false
+  private var heldKeys: Set<Int> = []
+  private var repeatKeyCode: Int? = nil
+  private var repeatDelayWorkItem: DispatchWorkItem? = nil
+  private var repeatTimer: Timer? = nil
   private var observers: [NSObjectProtocol] = []
 
   init(viewController: RustDeskFlutterViewController) {
@@ -56,6 +148,7 @@ final class IosPointerLockManager {
 
   deinit {
     detachAllMice()
+    detachKeyboard()
     for observer in observers {
       NotificationCenter.default.removeObserver(observer)
     }
@@ -71,12 +164,25 @@ final class IosPointerLockManager {
       case "setInRemoteSession":
         let active = (call.arguments as? Bool) ?? false
         self.inRemoteSession = active
+        if !active {
+          self.softKeyboardOpen = false
+        }
         self.refreshState()
-        result(self.isLocked)
+        result([
+          "locked": self.isLocked,
+          "hasMouse": self.hasConnectedMouse(),
+          "keyboardCaptured": self.isKeyboardCaptured,
+        ])
+      case "setSoftKeyboardOpen":
+        let open = (call.arguments as? Bool) ?? false
+        self.softKeyboardOpen = open
+        self.refreshState()
+        result(self.isKeyboardCaptured)
       case "getStatus":
         result([
           "locked": self.isLocked,
           "hasMouse": self.hasConnectedMouse(),
+          "keyboardCaptured": self.isKeyboardCaptured,
         ])
       default:
         result(FlutterMethodNotImplemented)
@@ -98,6 +204,24 @@ final class IosPointerLockManager {
     observers.append(
       nc.addObserver(
         forName: .GCMouseDidDisconnect,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        self?.refreshState()
+      }
+    )
+    observers.append(
+      nc.addObserver(
+        forName: .GCKeyboardDidConnect,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        self?.refreshState()
+      }
+    )
+    observers.append(
+      nc.addObserver(
+        forName: .GCKeyboardDidDisconnect,
         object: nil,
         queue: .main
       ) { [weak self] _ in
@@ -130,22 +254,123 @@ final class IosPointerLockManager {
     return !GCMouse.mice().isEmpty || GCMouse.current != nil
   }
 
+  private func hasConnectedKeyboard() -> Bool {
+    return GCKeyboard.coalesced != nil
+  }
+
+  private func isModifierHid(_ hid: Int) -> Bool {
+    return (hid >= 0xE0 && hid <= 0xE7) || hid == 0x39
+  }
+
+  private func stopKeyRepeat() {
+    repeatDelayWorkItem?.cancel()
+    repeatDelayWorkItem = nil
+    repeatTimer?.invalidate()
+    repeatTimer = nil
+    repeatKeyCode = nil
+  }
+
+  private func startKeyRepeat(for hid: Int) {
+    stopKeyRepeat()
+    if isModifierHid(hid) {
+      return
+    }
+    repeatKeyCode = hid
+    let work = DispatchWorkItem { [weak self] in
+      guard let self = self, self.isKeyboardCaptured, self.repeatKeyCode == hid, self.heldKeys.contains(hid) else {
+        return
+      }
+      self.repeatTimer = Timer.scheduledTimer(withTimeInterval: 0.045, repeats: true) { [weak self] _ in
+        guard let self = self, self.isKeyboardCaptured, self.repeatKeyCode == hid, self.heldKeys.contains(hid) else {
+          self?.stopKeyRepeat()
+          return
+        }
+        self.channel.invokeMethod("onRawKey", arguments: [
+          "usbHid": hid,
+          "pressed": true,
+        ])
+      }
+    }
+    repeatDelayWorkItem = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.42, execute: work)
+  }
+
+  private func releaseAllHeldKeys() {
+    stopKeyRepeat()
+    if heldKeys.isEmpty {
+      return
+    }
+    let keysToRelease = Array(heldKeys)
+    heldKeys.removeAll()
+    for hid in keysToRelease {
+      channel.invokeMethod("onRawKey", arguments: [
+        "usbHid": hid,
+        "pressed": false,
+      ])
+    }
+  }
+
+  private func attachKeyboard() {
+    guard let input = GCKeyboard.coalesced?.keyboardInput else { return }
+    input.keyChangedHandler = { [weak self] _, _, keyCode, pressed in
+      let hid = Int(keyCode.rawValue)
+      if hid <= 0 { return }
+      DispatchQueue.main.async {
+        guard let self = self, self.isKeyboardCaptured else { return }
+        if pressed {
+          self.heldKeys.insert(hid)
+          self.startKeyRepeat(for: hid)
+        } else {
+          self.heldKeys.remove(hid)
+          if self.repeatKeyCode == hid {
+            self.stopKeyRepeat()
+          }
+        }
+        self.channel.invokeMethod("onRawKey", arguments: [
+          "usbHid": hid,
+          "pressed": pressed,
+        ])
+      }
+    }
+  }
+
+  private func detachKeyboard() {
+    GCKeyboard.coalesced?.keyboardInput?.keyChangedHandler = nil
+    releaseAllHeldKeys()
+  }
+
   private func refreshState() {
     let hasMouse = hasConnectedMouse()
+    let hasKeyboard = hasConnectedKeyboard()
     let shouldLock = inRemoteSession && isAppActive && hasMouse
+    let shouldCaptureKeyboard = inRemoteSession && isAppActive && !softKeyboardOpen && hasKeyboard
+
     if shouldLock {
       attachAllMice()
     } else {
       detachAllMice()
     }
-    let lockChanged = (isLocked != shouldLock)
+
+    if shouldCaptureKeyboard {
+      attachKeyboard()
+    } else {
+      detachKeyboard()
+    }
+
+    let stateChanged = (isLocked != shouldLock) || (isKeyboardCaptured != shouldCaptureKeyboard)
     isLocked = shouldLock
-    viewController?.updatePointerLock(inSession: inRemoteSession, locked: shouldLock)
-    if lockChanged {
+    isKeyboardCaptured = shouldCaptureKeyboard
+    viewController?.updatePointerLock(
+      inSession: inRemoteSession,
+      locked: shouldLock,
+      captureKeyboard: shouldCaptureKeyboard
+    )
+    if stateChanged {
       DispatchQueue.main.async { [weak self] in
         self?.channel.invokeMethod("onPointerLockChanged", arguments: [
           "locked": shouldLock,
           "hasMouse": hasMouse,
+          "keyboardCaptured": shouldCaptureKeyboard,
         ])
       }
     }

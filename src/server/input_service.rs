@@ -3520,12 +3520,14 @@ fn skip_led_sync_control_key(key: &ControlKey) -> bool {
         ControlKey::Control
             | ControlKey::RControl
             | ControlKey::Meta
+            | ControlKey::RWin
             | ControlKey::Shift
             | ControlKey::RShift
             | ControlKey::Alt
             | ControlKey::RAlt
             | ControlKey::Tab
             | ControlKey::Return
+            | ControlKey::Escape
     )
 }
 
@@ -3567,7 +3569,72 @@ fn skip_led_sync_rdev_key(key: &RdevKey) -> bool {
             | RdevKey::AltGr
             | RdevKey::Tab
             | RdevKey::Return
+            | RdevKey::Escape
     )
+}
+
+#[cfg(target_os = "windows")]
+fn is_escape_key_event(evt: &KeyEvent) -> bool {
+    match &evt.union {
+        Some(key_event::Union::ControlKey(ck)) => {
+            ck.enum_value_or(ControlKey::Unknown) == ControlKey::Escape
+        }
+        Some(key_event::Union::Chr(code)) => {
+            if is_legacy_mode(evt) {
+                false
+            } else {
+                crate::keyboard::keycode_to_rdev_key(*code) == RdevKey::Escape
+            }
+        }
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn try_handle_ctrl_shift_esc(evt: &KeyEvent) -> bool {
+    if !evt.down || !is_escape_key_event(evt) {
+        return false;
+    }
+    let (ctrl_down, shift_down, alt_down, meta_down) = if let Ok(mut en) = ENIGO.lock() {
+        let ctrl = get_modifier_state(Key::Control, &mut en)
+            || get_modifier_state(Key::RightControl, &mut en)
+            || evt.modifiers.iter().any(|m| {
+                let v = m.value();
+                v == ControlKey::Control.value() || v == ControlKey::RControl.value()
+            });
+        let shift = get_modifier_state(Key::Shift, &mut en)
+            || get_modifier_state(Key::RightShift, &mut en)
+            || evt.modifiers.iter().any(|m| {
+                let v = m.value();
+                v == ControlKey::Shift.value() || v == ControlKey::RShift.value()
+            });
+        let alt = get_modifier_state(Key::Alt, &mut en)
+            || get_modifier_state(Key::RightAlt, &mut en)
+            || evt.modifiers.iter().any(|m| {
+                let v = m.value();
+                v == ControlKey::Alt.value() || v == ControlKey::RAlt.value()
+            });
+        let meta = get_modifier_state(Key::Meta, &mut en)
+            || get_modifier_state(Key::RWin, &mut en)
+            || evt.modifiers.iter().any(|m| {
+                let v = m.value();
+                v == ControlKey::Meta.value() || v == ControlKey::RWin.value()
+            });
+        (ctrl, shift, alt, meta)
+    } else {
+        return false;
+    };
+
+    if ctrl_down && shift_down && !alt_down && !meta_down {
+        std::thread::spawn(|| {
+            let taskmgr = r"C:\Windows\System32\Taskmgr.exe";
+            if crate::platform::windows::run_exe_direct(taskmgr, vec![], true).is_err() {
+                let _ = crate::platform::windows::run_exe_in_cur_session(taskmgr, vec![], true);
+            }
+        });
+        return true;
+    }
+    false
 }
 
 #[inline]
@@ -3581,41 +3648,60 @@ pub fn handle_key_(evt: &KeyEvent) {
         return;
     }
 
+    #[cfg(target_os = "windows")]
+    if try_handle_ctrl_shift_esc(evt) {
+        return;
+    }
+
     #[cfg(target_os = "linux")]
     super::uinput::prepare_layout(evt);
+
+    // Never inject synthetic CapsLock/NumLock toggles during key release or while
+    // hotkey modifiers (Ctrl/Alt/Win) are held down (would break Win+., Win+V, etc.).
+    #[cfg(target_os = "windows")]
+    let skip_lock_sync_for_hotkey = !evt.down
+        || has_hotkey_modifiers(evt)
+        || ENIGO
+            .lock()
+            .map(|mut en| is_hot_key_modifiers_down(&mut en))
+            .unwrap_or(false);
+    #[cfg(not(target_os = "windows"))]
+    let skip_lock_sync_for_hotkey = false;
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let mut _lock_mode_handler = None;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    match &evt.union {
-        Some(key_event::Union::Unicode(..)) | Some(key_event::Union::Seq(..)) => {
-            _lock_mode_handler = Some(LockModesHandler::new_handler(&evt, false));
-        }
-        Some(key_event::Union::ControlKey(ck)) => {
-            let key = ck.enum_value_or(ControlKey::Unknown);
-            if !skip_led_sync_control_key(&key) {
-                #[cfg(target_os = "macos")]
-                let is_numpad_key = false;
-                #[cfg(any(target_os = "windows", target_os = "linux"))]
-                let is_numpad_key = is_numpad_control_key(&key);
-                _lock_mode_handler = Some(LockModesHandler::new_handler(&evt, is_numpad_key));
+    if !skip_lock_sync_for_hotkey {
+        match &evt.union {
+            Some(key_event::Union::Unicode(..)) | Some(key_event::Union::Seq(..)) => {
+                _lock_mode_handler = Some(LockModesHandler::new_handler(&evt, false));
             }
-        }
-        Some(key_event::Union::Chr(code)) => {
-            if is_legacy_mode(&evt) {
-                _lock_mode_handler = Some(LockModesHandler::new_handler(evt, false));
-            } else {
-                let key = crate::keyboard::keycode_to_rdev_key(*code);
-                if !skip_led_sync_rdev_key(&key) {
+            Some(key_event::Union::ControlKey(ck)) => {
+                let key = ck.enum_value_or(ControlKey::Unknown);
+                if !skip_led_sync_control_key(&key) {
                     #[cfg(target_os = "macos")]
                     let is_numpad_key = false;
                     #[cfg(any(target_os = "windows", target_os = "linux"))]
-                    let is_numpad_key = crate::keyboard::is_numpad_rdev_key(&key);
-                    _lock_mode_handler = Some(LockModesHandler::new_handler(evt, is_numpad_key));
+                    let is_numpad_key = is_numpad_control_key(&key);
+                    _lock_mode_handler = Some(LockModesHandler::new_handler(&evt, is_numpad_key));
                 }
             }
+            Some(key_event::Union::Chr(code)) => {
+                if is_legacy_mode(&evt) {
+                    _lock_mode_handler = Some(LockModesHandler::new_handler(evt, false));
+                } else {
+                    let key = crate::keyboard::keycode_to_rdev_key(*code);
+                    if !skip_led_sync_rdev_key(&key) {
+                        #[cfg(target_os = "macos")]
+                        let is_numpad_key = false;
+                        #[cfg(any(target_os = "windows", target_os = "linux"))]
+                        let is_numpad_key = crate::keyboard::is_numpad_rdev_key(&key);
+                        _lock_mode_handler = Some(LockModesHandler::new_handler(evt, is_numpad_key));
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 
     match evt.mode.enum_value() {

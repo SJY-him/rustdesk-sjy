@@ -20,6 +20,7 @@ class IosPointerLock {
   final RxBool isLocked = false.obs;
   final RxBool hasMouse = false.obs;
   final RxBool isUsingTouch = false.obs;
+  final RxBool isHardwareKeyboardCaptured = false.obs;
 
   double _scrollRemX = 0;
   double _scrollRemY = 0;
@@ -37,6 +38,18 @@ class IosPointerLock {
     _channel.setMethodCallHandler(_handleNativeCall);
   }
 
+  Future<void> setSoftKeyboardOpen(bool open) async {
+    if (!isIOS) return;
+    _ensureInitialized();
+    try {
+      final captured =
+          await _channel.invokeMethod<bool>('setSoftKeyboardOpen', open);
+      if (captured != null) {
+        isHardwareKeyboardCaptured.value = captured;
+      }
+    } catch (_) {}
+  }
+
   Future<void> attachSession(FFI ffi) async {
     if (!isIOS) return;
     _ensureInitialized();
@@ -44,10 +57,18 @@ class IosPointerLock {
     _scrollRemX = 0;
     _scrollRemY = 0;
     try {
-      final locked = await _channel.invokeMethod<bool>('setInRemoteSession', true);
-      if (locked != null) {
+      final res = await _channel.invokeMethod<dynamic>('setInRemoteSession', true);
+      if (res is Map) {
+        final locked = res['locked'] == true;
         isLocked.value = locked;
+        hasMouse.value = res['hasMouse'] == true;
+        isHardwareKeyboardCaptured.value = res['keyboardCaptured'] == true;
         if (locked) {
+          ffi.inputModel.isPhysicalMouse.value = false;
+        }
+      } else if (res is bool) {
+        isLocked.value = res;
+        if (res) {
           ffi.inputModel.isPhysicalMouse.value = false;
         }
       }
@@ -62,8 +83,9 @@ class IosPointerLock {
     _scrollRemX = 0;
     _scrollRemY = 0;
     isLocked.value = false;
+    isHardwareKeyboardCaptured.value = false;
     try {
-      await _channel.invokeMethod<bool>('setInRemoteSession', false);
+      await _channel.invokeMethod<dynamic>('setInRemoteSession', false);
     } catch (_) {}
   }
 
@@ -75,9 +97,26 @@ class IosPointerLock {
           final locked = args['locked'] == true;
           isLocked.value = locked;
           hasMouse.value = args['hasMouse'] == true;
+          if (args.containsKey('keyboardCaptured')) {
+            isHardwareKeyboardCaptured.value = args['keyboardCaptured'] == true;
+          }
           if (locked) {
             _activeFfi?.inputModel.isPhysicalMouse.value = false;
           }
+        }
+        return null;
+
+      case 'onRawKey':
+        final ffi = _activeFfi;
+        if (ffi == null || ffi.ffiModel.viewOnly || !ffi.ffiModel.keyboard) {
+          return null;
+        }
+        final args = call.arguments as Map<dynamic, dynamic>?;
+        if (args == null) return null;
+        final usbHid = (args['usbHid'] as num?)?.toInt() ?? 0;
+        final pressed = args['pressed'] == true;
+        if (usbHid > 0) {
+          ffi.inputModel.handleIosRawHardwareKey(usbHid, pressed);
         }
         return null;
 

@@ -142,7 +142,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
     gFFI.inputModel.listenToMouse(true);
     if (isIOS) {
-      unawaited(IosPointerLock.instance.attachSession(gFFI));
+      unawaited(IosPointerLock.instance.attachSession(gFFI).then((_) {
+        if (mounted) {
+          unawaited(IosPointerLock.instance
+              .setSoftKeyboardOpen(!gFFI.ffiModel.pi.isSet.value || _showEdit));
+        }
+      }));
     }
     gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId);
     keyboardSubscription =
@@ -180,6 +185,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // Require explicit user confirmation before allowing soft-keyboard and
     // clipboard-assisted text input. Physical keyboard events are not gated here.
     _waylandKeyboardGateWorker = ever(gFFI.ffiModel.pi.isSet, (bool isSet) {
+      if (isIOS) {
+        unawaited(IosPointerLock.instance.setSoftKeyboardOpen(
+            !isSet || _showEdit || gFFI.chatModel.chatWindowOverlayEntry != null));
+      }
       if (isSet) {
         _initWaylandKeyboardGateIfNeeded();
       }
@@ -292,6 +301,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       );
 
   void onSoftKeyboardChanged(bool visible) {
+    if (isIOS) {
+      unawaited(IosPointerLock.instance.setSoftKeyboardOpen(
+          visible || gFFI.chatModel.chatWindowOverlayEntry != null));
+    }
     if (!visible) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       // [pi.version.isNotEmpty] -> check ready or not, avoid login without soft-keyboard
@@ -930,6 +943,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
     gFFI.chatModel.changeCurrentKey(MessageKey(id, ChatModel.clientModeID));
     gFFI.chatModel.toggleChatOverlay(requestSoftKeyboard: requestSoftKeyboard);
+    if (isIOS) {
+      unawaited(IosPointerLock.instance.setSoftKeyboardOpen(
+          _showEdit || gFFI.chatModel.chatWindowOverlayEntry != null));
+    }
   }
 
   showChatOptions(String id) async {
