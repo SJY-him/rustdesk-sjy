@@ -1234,10 +1234,36 @@ fn active_mouse_(_conn: i32) -> bool {
 }
 
 #[cfg(target_os = "windows")]
+pub fn is_recent_remote_touch() -> bool {
+    win_touch::is_recent_remote_touch()
+}
+
+#[cfg(target_os = "windows")]
 mod win_touch {
+    use enigo::MouseControllable;
     use std::ffi::c_void;
     use std::ptr;
+    use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::Mutex;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    static LAST_REMOTE_TOUCH_MS: AtomicI64 = AtomicI64::new(0);
+
+    #[inline]
+    fn mark_remote_touch() {
+        LAST_REMOTE_TOUCH_MS.store(hbb_common::get_time(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn is_recent_remote_touch() -> bool {
+        let last = LAST_REMOTE_TOUCH_MS.load(Ordering::Relaxed);
+        if last == 0 {
+            return false;
+        }
+        let dt = hbb_common::get_time() - last;
+        dt >= 0 && dt <= 1500
+    }
 
     const PT_TOUCH: u32 = 0x0000_0002;
     const TOUCH_FEEDBACK_DEFAULT: u32 = 0x0000_0001;
@@ -1251,6 +1277,24 @@ mod win_touch {
     const POINTER_FLAG_DOWN: u32 = 0x0001_0000;
     const POINTER_FLAG_UPDATE: u32 = 0x0002_0000;
     const POINTER_FLAG_UP: u32 = 0x0004_0000;
+
+    const SM_XVIRTUALSCREEN: i32 = 76;
+    const SM_YVIRTUALSCREEN: i32 = 77;
+    const SM_CXVIRTUALSCREEN: i32 = 78;
+    const SM_CYVIRTUALSCREEN: i32 = 79;
+
+    const WM_NCHITTEST: u32 = 0x0084;
+    const SMTO_ABORTIFHUNG: u32 = 0x0002;
+    const GA_ROOT: u32 = 2;
+
+    // Fingertip micro-jitter deadzone (18 physical px on 2560x1600 = ~12 logical px)
+    // so normal taps never turn into mini-drags and always register for double-tap.
+    const HOLD_JITTER_SLOP_PX: i32 = 18;
+    // Balanced contact half-size (clamped to screen bounds) for accurate tapping.
+    const CONTACT_HALF_SIZE_PX: i32 = 6;
+    // Generous finger double-tap snap window for high-DPI screens (2560x1600).
+    const DOUBLE_TAP_SNAP_PX: i32 = 64;
+    const DOUBLE_TAP_WINDOW_MS: u64 = 550;
 
     #[repr(C)]
     #[derive(Copy, Clone, Default)]
@@ -1308,13 +1352,164 @@ mod win_touch {
     extern "system" {
         fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
+        fn QueryFullProcessImageNameW(
+            h_process: *mut c_void,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetSystemMetrics(n_index: i32) -> i32;
+        fn WindowFromPoint(point: Point) -> *mut c_void;
+        fn GetAncestor(hwnd: *mut c_void, ga_flags: u32) -> *mut c_void;
+        fn GetClassNameW(hwnd: *mut c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        fn SendMessageTimeoutW(
+            hwnd: *mut c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+            fu_flags: u32,
+            u_timeout: u32,
+            lpdw_result: *mut usize,
+        ) -> isize;
+    }
+
+    fn get_window_class(hwnd: *mut c_void) -> String {
+        if hwnd.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 0 {
+            String::from_utf16_lossy(&buf[..len as usize])
+        } else {
+            String::new()
+        }
+    }
+
+    fn get_window_process_name(hwnd: *mut c_void) -> String {
+        if hwnd.is_null() {
+            return String::new();
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid as *mut u32);
+            if pid == 0 {
+                return String::new();
+            }
+            const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+            let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if hproc.is_null() {
+                return String::new();
+            }
+            let mut buf = [0u16; 260];
+            let mut sz: u32 = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut sz as *mut u32);
+            CloseHandle(hproc);
+            if ok != 0 && sz > 0 {
+                String::from_utf16_lossy(&buf[..sz as usize]).to_lowercase()
+            } else {
+                String::new()
+            }
+        }
+    }
+
+    fn is_desktop_or_shell_icon_window(x: i32, y: i32) -> (bool, String, String) {
+        unsafe {
+            let hwnd = WindowFromPoint(Point { x, y });
+            if hwnd.is_null() {
+                return (false, String::new(), String::new());
+            }
+            let cls = get_window_class(hwnd);
+            let proc_path = get_window_process_name(hwnd);
+            let is_shell = cls == "SysListView32"
+                || cls == "DirectUIHWND"
+                || cls == "SHELLDLL_DefView"
+                || cls == "Progman"
+                || cls == "WorkerW"
+                || proc_path.contains("coodesker");
+            (is_shell, cls, proc_path)
+        }
+    }
+
+    fn is_chrome_ht(ht: isize) -> bool {
+        // HTCAPTION(2), HTSYSMENU(3), HTMINBUTTON(8), HTMAXBUTTON(9),
+        // HTLEFT..HTBOTTOMRIGHT(10..=17), HTCLOSE(20)
+        matches!(ht, 2 | 3 | 8 | 9 | 10..=17 | 20)
+    }
+
+    fn query_ht(hwnd: *mut c_void, x: i32, y: i32) -> isize {
+        unsafe {
+            let lparam = ((y as u16 as u32) << 16 | (x as u16 as u32)) as isize;
+            let mut res: usize = 0;
+            let ok = SendMessageTimeoutW(
+                hwnd,
+                WM_NCHITTEST,
+                0,
+                lparam,
+                SMTO_ABORTIFHUNG,
+                50,
+                &mut res as *mut usize,
+            );
+            if ok != 0 { res as isize } else { 0 }
+        }
+    }
+
+    fn is_non_client_chrome(x: i32, y: i32) -> (bool, isize, isize) {
+        unsafe {
+            let hwnd = WindowFromPoint(Point { x, y });
+            if hwnd.is_null() {
+                return (false, 0, 0);
+            }
+            let ht = query_ht(hwnd, x, y);
+            if is_chrome_ht(ht) {
+                return (true, ht, ht);
+            }
+            let root = GetAncestor(hwnd, GA_ROOT);
+            if !root.is_null() && root != hwnd {
+                let root_ht = query_ht(root, x, y);
+                if is_chrome_ht(root_ht) {
+                    return (true, ht, root_ht);
+                }
+                return (false, ht, root_ht);
+            }
+            (false, ht, ht)
+        }
+    }
+
+    fn trace_log(msg: &str) {
+        if std::path::Path::new(r"D:\rustdesk-dev\ENABLE_TOUCH_LOG").exists() {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(r"D:\rustdesk-dev\touch_trace.log")
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "{}", msg);
+            }
+        }
     }
 
     struct TouchState {
         initialized: bool,
         active: bool,
+        mouse_fallback: bool,
+        ignore_until_up: bool,
+        down_x: i32,
+        down_y: i32,
+        down_at: Option<Instant>,
+        moved_past_slop: bool,
         last_x: i32,
         last_y: i32,
+        last_inject_at: Option<Instant>,
+        last_tap: Option<(i32, i32, Instant)>,
+        heartbeat_started: bool,
         init_fn: Option<InitTouchInjectionFn>,
         inject_fn: Option<InjectTouchInputFn>,
         probed: bool,
@@ -1323,14 +1518,40 @@ mod win_touch {
     static TOUCH_STATE: Mutex<TouchState> = Mutex::new(TouchState {
         initialized: false,
         active: false,
+        mouse_fallback: false,
+        ignore_until_up: false,
+        down_x: 0,
+        down_y: 0,
+        down_at: None,
+        moved_past_slop: false,
         last_x: 0,
         last_y: 0,
+        last_inject_at: None,
+        last_tap: None,
+        heartbeat_started: false,
         init_fn: None,
         inject_fn: None,
         probed: false,
     });
 
     fn make_touch_info(x: i32, y: i32, flags: u32) -> PointerTouchInfo {
+        let (vx, vy, vw, vh) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        let max_x = if vw > 0 { vx + vw - 1 } else { x + CONTACT_HALF_SIZE_PX };
+        let max_y = if vh > 0 { vy + vh - 1 } else { y + CONTACT_HALF_SIZE_PX };
+        let cx = x.clamp(vx, max_x);
+        let cy = y.clamp(vy, max_y);
+        let left = (cx - CONTACT_HALF_SIZE_PX).max(vx);
+        let top = (cy - CONTACT_HALF_SIZE_PX).max(vy);
+        let right = (cx + CONTACT_HALF_SIZE_PX).min(max_x);
+        let bottom = (cy + CONTACT_HALF_SIZE_PX).min(max_y);
+
         PointerTouchInfo {
             pointer_info: PointerInfo {
                 pointer_type: PT_TOUCH,
@@ -1339,7 +1560,7 @@ mod win_touch {
                 pointer_flags: flags,
                 source_device: ptr::null_mut(),
                 hwnd_target: ptr::null_mut(),
-                pt_pixel_location: Point { x, y },
+                pt_pixel_location: Point { x: cx, y: cy },
                 pt_himetric_location: Point::default(),
                 pt_pixel_location_raw: Point::default(),
                 pt_himetric_location_raw: Point::default(),
@@ -1353,15 +1574,53 @@ mod win_touch {
             touch_flags: TOUCH_FLAG_NONE,
             touch_mask: TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE,
             rc_contact: Rect {
-                left: x - 2,
-                top: y - 2,
-                right: x + 2,
-                bottom: y + 2,
+                left,
+                top,
+                right,
+                bottom,
             },
             rc_contact_raw: Rect::default(),
             orientation: 90,
             pressure: 512,
         }
+    }
+
+    fn ensure_heartbeat(state: &mut TouchState) {
+        if state.heartbeat_started {
+            return;
+        }
+        state.heartbeat_started = true;
+        thread::spawn(|| loop {
+            thread::sleep(Duration::from_millis(30));
+            let need_ping = if let Ok(st) = TOUCH_STATE.lock() {
+                st.active
+                    && st
+                        .last_inject_at
+                        .map(|t| t.elapsed() >= Duration::from_millis(45))
+                        .unwrap_or(true)
+            } else {
+                false
+            };
+            if !need_ping {
+                continue;
+            }
+            crate::platform::windows::try_change_desktop();
+            if let Ok(mut st) = TOUCH_STATE.lock() {
+                if st.active {
+                    let (lx, ly) = (st.last_x, st.last_y);
+                    // Never re-initialize from heartbeat (which would cancel active touch).
+                    if inject_raw(
+                        &mut st,
+                        lx,
+                        ly,
+                        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                        false,
+                    ) {
+                        st.last_inject_at = Some(Instant::now());
+                    }
+                }
+            }
+        });
     }
 
     fn ensure_loaded(state: &mut TouchState) -> bool {
@@ -1390,7 +1649,13 @@ mod win_touch {
         state.initialized && state.inject_fn.is_some()
     }
 
-    fn inject_raw(state: &mut TouchState, x: i32, y: i32, flags: u32) -> bool {
+    fn inject_raw(
+        state: &mut TouchState,
+        x: i32,
+        y: i32,
+        flags: u32,
+        allow_reinit: bool,
+    ) -> bool {
         if !ensure_loaded(state) {
             return false;
         }
@@ -1403,61 +1668,241 @@ mod win_touch {
         if ok != 0 {
             return true;
         }
-        // Retry re-initialization once in case the active desktop changed (e.g. UAC/lock screen).
-        if let Some(init_fn) = state.init_fn {
-            if unsafe { init_fn(10, TOUCH_FEEDBACK_DEFAULT) } != 0 {
-                state.initialized = true;
-                return unsafe { inject_fn(1, &info as *const PointerTouchInfo) } != 0;
+        // Retry re-initialization only on DOWN (never mid-stroke, which cancels the active touch).
+        if allow_reinit {
+            if let Some(init_fn) = state.init_fn {
+                if unsafe { init_fn(10, TOUCH_FEEDBACK_DEFAULT) } != 0 {
+                    state.initialized = true;
+                    return unsafe { inject_fn(1, &info as *const PointerTouchInfo) } != 0;
+                }
             }
         }
         false
     }
 
     pub fn touch_down(x: i32, y: i32) {
+        mark_remote_touch();
         crate::platform::windows::try_change_desktop();
+        let (use_mouse, ht, root_ht) = is_non_client_chrome(x, y);
         if let Ok(mut state) = TOUCH_STATE.lock() {
+            state.ignore_until_up = false;
+            if state.mouse_fallback {
+                if let Ok(mut en) = super::ENIGO.lock() {
+                    en.mouse_up(super::MouseButton::Left);
+                }
+                state.mouse_fallback = false;
+            }
             if state.active {
                 let (lx, ly) = (state.last_x, state.last_y);
-                let _ = inject_raw(&mut state, lx, ly, POINTER_FLAG_UP);
+                let _ = inject_raw(&mut state, lx, ly, POINTER_FLAG_UP, false);
                 state.active = false;
             }
-            if inject_raw(
-                &mut state,
-                x,
-                y,
-                POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-            ) {
-                state.active = true;
+            if use_mouse {
+                state.last_tap = None;
+                trace_log(&format!("DOWN mouse ({},{}) ht={} root_ht={}", x, y, ht, root_ht));
+                if let Ok(mut en) = super::ENIGO.lock() {
+                    en.mouse_move_to(x, y);
+                }
+                thread::sleep(Duration::from_millis(5));
+                if let Ok(mut en) = super::ENIGO.lock() {
+                    let _ = en.mouse_down(super::MouseButton::Left);
+                }
+                state.mouse_fallback = true;
                 state.last_x = x;
                 state.last_y = y;
+                return;
+            }
+
+            // Snap 2nd tap of a quick finger double-tap to 1st tap's exact coordinates
+            // so Windows (SM_CXDOUBLECLK = 4px) and desktop organizers (e.g. Coodesker)
+            // reliably launch shortcuts and folders.
+            let mut tx = x;
+            let mut ty = y;
+            let mut snapped = false;
+            if let Some((px, py, prev_up_at)) = state.last_tap.take() {
+                let elapsed = prev_up_at.elapsed();
+                if elapsed <= Duration::from_millis(DOUBLE_TAP_WINDOW_MS)
+                    && (x - px).abs() <= DOUBLE_TAP_SNAP_PX
+                    && (y - py).abs() <= DOUBLE_TAP_SNAP_PX
+                {
+                    tx = px;
+                    ty = py;
+                    snapped = true;
+                    // Ensure at least 20ms separation between Tap 1 UP and Tap 2 DOWN
+                    if elapsed < Duration::from_millis(20) {
+                        thread::sleep(Duration::from_millis(20) - elapsed);
+                    }
+                }
+            }
+
+            let (is_shell_icon, cls, proc_path) = is_desktop_or_shell_icon_window(tx, ty);
+            if snapped && is_shell_icon {
+                trace_log(&format!(
+                    "DBLCLK shell-mouse ({},{})->({},{}) cls={} proc={}",
+                    x, y, tx, ty, cls, proc_path
+                ));
+                if let Ok(mut en) = super::ENIGO.lock() {
+                    en.mouse_move_to(tx, ty);
+                }
+                thread::sleep(Duration::from_millis(10));
+                if let Ok(mut en) = super::ENIGO.lock() {
+                    let _ = en.mouse_down(super::MouseButton::Left);
+                    en.mouse_up(super::MouseButton::Left);
+                }
+                thread::sleep(Duration::from_millis(35));
+                if let Ok(mut en) = super::ENIGO.lock() {
+                    let _ = en.mouse_down(super::MouseButton::Left);
+                    en.mouse_up(super::MouseButton::Left);
+                }
+                state.active = false;
+                state.mouse_fallback = false;
+                state.ignore_until_up = true;
+                state.down_at = None;
+                state.last_tap = None;
+                return;
+            }
+
+            ensure_heartbeat(&mut state);
+            let ok = inject_raw(
+                &mut state,
+                tx,
+                ty,
+                POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                true,
+            );
+            trace_log(&format!(
+                "DOWN touch ({},{})->({},{}) snap={} cls={} ht={} root_ht={} ok={}",
+                x, y, tx, ty, snapped, cls, ht, root_ht, ok
+            ));
+            if ok {
+                let now = Instant::now();
+                state.active = true;
+                state.down_x = tx;
+                state.down_y = ty;
+                state.down_at = Some(now);
+                state.moved_past_slop = false;
+                state.last_x = tx;
+                state.last_y = ty;
+                state.last_inject_at = Some(now);
+                // Keep snapped flag implicitly cleared: if this was a double-tap,
+                // don't chain a 3rd tap onto it.
+                if snapped {
+                    state.down_at = None;
+                }
             }
         }
     }
 
     pub fn touch_move(x: i32, y: i32) {
+        mark_remote_touch();
         crate::platform::windows::try_change_desktop();
         if let Ok(mut state) = TOUCH_STATE.lock() {
-            let flags = if state.active {
-                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
-            } else {
-                POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
-            };
-            if inject_raw(&mut state, x, y, flags) {
-                state.active = true;
+            if state.ignore_until_up {
+                return;
+            }
+            if state.mouse_fallback {
+                if let Ok(mut en) = super::ENIGO.lock() {
+                    en.mouse_move_to(x, y);
+                }
                 state.last_x = x;
                 state.last_y = y;
+                return;
+            }
+            if !state.active {
+                ensure_heartbeat(&mut state);
+                if inject_raw(
+                    &mut state,
+                    x,
+                    y,
+                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                    true,
+                ) {
+                    state.active = true;
+                    state.down_x = x;
+                    state.down_y = y;
+                    state.moved_past_slop = false;
+                    state.last_x = x;
+                    state.last_y = y;
+                    state.last_inject_at = Some(Instant::now());
+                }
+                return;
+            }
+
+            if !state.moved_past_slop {
+                if (x - state.down_x).abs() <= HOLD_JITTER_SLOP_PX
+                    && (y - state.down_y).abs() <= HOLD_JITTER_SLOP_PX
+                {
+                    // Suppress micro-jitter while holding finger still.
+                    return;
+                }
+                state.moved_past_slop = true;
+            }
+
+            if inject_raw(
+                &mut state,
+                x,
+                y,
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                false,
+            ) {
+                state.last_x = x;
+                state.last_y = y;
+                state.last_inject_at = Some(Instant::now());
             }
         }
     }
 
     pub fn touch_up(x: i32, y: i32) {
+        mark_remote_touch();
         crate::platform::windows::try_change_desktop();
         if let Ok(mut state) = TOUCH_STATE.lock() {
-            if state.active {
-                let _ = inject_raw(&mut state, x, y, POINTER_FLAG_UP);
-                state.active = false;
+            if state.ignore_until_up {
+                state.ignore_until_up = false;
+                return;
+            }
+            if state.mouse_fallback {
+                if let Ok(mut en) = super::ENIGO.lock() {
+                    en.mouse_move_to(x, y);
+                    en.mouse_up(super::MouseButton::Left);
+                }
+                state.mouse_fallback = false;
                 state.last_x = x;
                 state.last_y = y;
+                return;
+            }
+            if state.active {
+                let (ux, uy) = if state.moved_past_slop {
+                    (x, y)
+                } else {
+                    (state.down_x, state.down_y)
+                };
+                // Ensure a minimum 15ms contact dwell so Windows shell always registers ultra-fast taps.
+                if let Some(down_at) = state.down_at {
+                    let dwell = down_at.elapsed();
+                    if dwell < Duration::from_millis(15) {
+                        thread::sleep(Duration::from_millis(15) - dwell);
+                    }
+                }
+                let _ = inject_raw(&mut state, ux, uy, POINTER_FLAG_UP, false);
+                let is_quick_tap = (x - state.down_x).abs() <= 24
+                    && (y - state.down_y).abs() <= 24
+                    && state
+                        .down_at
+                        .map(|d| d.elapsed() <= Duration::from_millis(450))
+                        .unwrap_or(false);
+                trace_log(&format!(
+                    "UP touch ({},{}) moved={} quick_tap={}",
+                    ux, uy, state.moved_past_slop, is_quick_tap
+                ));
+                if is_quick_tap {
+                    state.last_tap = Some((ux, uy, Instant::now()));
+                }
+                state.active = false;
+                state.down_at = None;
+                state.moved_past_slop = false;
+                state.last_x = ux;
+                state.last_y = uy;
+                state.last_inject_at = None;
             }
         }
     }
