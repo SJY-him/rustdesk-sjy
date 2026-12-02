@@ -634,11 +634,14 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
   static const Duration _longPressDuration = Duration(milliseconds: 450);
   static const Duration _twoFingerTapMaxDuration = Duration(milliseconds: 350);
 
+  static const int _maxNativeSlots = 10;
+  static const int _multiTouchMagic = 0x40000000;
+
   final Map<int, Offset> _pointers = {};
+  final Map<int, int> _nativeSlots = {};
+  final Map<int, Offset> _nativeLastRemotePos = {};
   int? _primaryPointer;
   Offset _downPos = Offset.zero;
-  Offset _lastNativeTouchRemotePos = Offset.zero;
-  bool _nativeTouchActive = false;
   bool _dragging = false;
   bool _longPressFired = false;
   Timer? _longPressTimer;
@@ -647,18 +650,46 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
       ffi.ffiModel.pi.platform == kPeerPlatformWindows &&
       !inputModel.relativeMouseMode.value;
 
-  void _sendNativeTouch(String type, Offset remotePos) {
+  int? _allocNativeSlot(int pointer) {
+    final existing = _nativeSlots[pointer];
+    if (existing != null) return existing;
+    final used = _nativeSlots.values.toSet();
+    for (int s = 0; s < _maxNativeSlots; s++) {
+      if (!used.contains(s)) {
+        _nativeSlots[pointer] = s;
+        return s;
+      }
+    }
+    return null;
+  }
+
+  int _encodeTouchX(int slot, int x) {
+    return _multiTouchMagic | ((slot & 0x0F) << 24) | (x & 0x00FFFFFF);
+  }
+
+  void _sendNativeTouch(String type, int slot, Offset remotePos) {
     if (ffi.ffiModel.viewOnly || !ffi.ffiModel.keyboard) return;
-    _lastNativeTouchRemotePos = remotePos;
+    _nativeLastRemotePos[slot] = remotePos;
     unawaited(bind.sessionSendPointer(
       sessionId: ffi.sessionId,
       msg: json.encode(
         PointerEventToRust(kPointerEventKindTouch, type, {
-          'x': remotePos.dx.round(),
+          'x': _encodeTouchX(slot, remotePos.dx.round()),
           'y': remotePos.dy.round(),
         }).toJson(),
       ),
     ));
+  }
+
+  void _releaseAllNativeTouches() {
+    if (_nativeSlots.isEmpty) return;
+    final entries = _nativeSlots.entries.toList();
+    _nativeSlots.clear();
+    for (final entry in entries) {
+      final slot = entry.value;
+      final lastPos = _nativeLastRemotePos.remove(slot) ?? Offset.zero;
+      _sendNativeTouch('pan_end', slot, lastPos);
+    }
   }
 
   bool _twoFingerMode = false;
@@ -680,6 +711,7 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
   @override
   void dispose() {
     _longPressTimer?.cancel();
+    _releaseAllNativeTouches();
     super.dispose();
   }
 
@@ -690,10 +722,7 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
 
   void _resetAll({bool releaseLeftIfDragging = false}) {
     _cancelLongPress();
-    if (_nativeTouchActive) {
-      _nativeTouchActive = false;
-      _sendNativeTouch('pan_end', _lastNativeTouchRemotePos);
-    }
+    _releaseAllNativeTouches();
     if (releaseLeftIfDragging &&
         _dragging &&
         !inputModel.relativeMouseMode.value) {
@@ -723,6 +752,16 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
       IosPointerLock.instance.isUsingTouch.value = true;
     }
 
+    // True 10-finger native Windows multi-touch forwarding
+    if (_useNativeWindowsTouch) {
+      final remotePos = ffi.cursorModel.getRemotePosInRect(e.localPosition);
+      if (remotePos == null) return;
+      final slot = _allocNativeSlot(e.pointer);
+      if (slot == null) return;
+      _sendNativeTouch('pan_start', slot, remotePos);
+      return;
+    }
+
     _pointers[e.pointer] = e.localPosition;
 
     if (_pointers.length == 1 && !_twoFingerMode) {
@@ -736,12 +775,6 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
       _dragging = false;
       _longPressFired = false;
       _cancelLongPress();
-
-      if (_useNativeWindowsTouch) {
-        _nativeTouchActive = true;
-        _sendNativeTouch('pan_start', remotePos);
-        return;
-      }
 
       _longPressTimer = Timer(_longPressDuration, () async {
         if (!mounted ||
@@ -760,10 +793,6 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
       });
     } else if (_pointers.length == 2) {
       _cancelLongPress();
-      if (_nativeTouchActive) {
-        _nativeTouchActive = false;
-        _sendNativeTouch('pan_end', _lastNativeTouchRemotePos);
-      }
       if (_dragging && !inputModel.relativeMouseMode.value) {
         _dragging = false;
         unawaited(inputModel.sendMouse('up', MouseButtons.left));
@@ -789,6 +818,14 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
   }
 
   void _onPointerMove(PointerMoveEvent e) {
+    final nativeSlot = _nativeSlots[e.pointer];
+    if (nativeSlot != null) {
+      final remotePos = ffi.cursorModel.getRemotePosInRect(e.localPosition);
+      if (remotePos != null) {
+        _sendNativeTouch('pan_update', nativeSlot, remotePos);
+      }
+      return;
+    }
     if (!_pointers.containsKey(e.pointer)) return;
     _pointers[e.pointer] = e.localPosition;
 
@@ -835,13 +872,6 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
     }
 
     if (e.pointer != _primaryPointer || _longPressFired) return;
-    if (_nativeTouchActive) {
-      final remotePos = ffi.cursorModel.getRemotePosInRect(e.localPosition);
-      if (remotePos != null) {
-        _sendNativeTouch('pan_update', remotePos);
-      }
-      return;
-    }
     final movedDist = (e.localPosition - _downPos).distance;
     if (movedDist > _longPressSlop) {
       _cancelLongPress();
@@ -875,6 +905,15 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
   }
 
   void _onPointerUp(PointerUpEvent e) {
+    final nativeSlot = _nativeSlots.remove(e.pointer);
+    if (nativeSlot != null) {
+      final remotePos = ffi.cursorModel.getRemotePosInRect(e.localPosition) ??
+          _nativeLastRemotePos[nativeSlot] ??
+          Offset.zero;
+      _nativeLastRemotePos.remove(nativeSlot);
+      _sendNativeTouch('pan_end', nativeSlot, remotePos);
+      return;
+    }
     if (!_pointers.containsKey(e.pointer)) return;
     _pointers.remove(e.pointer);
 
@@ -900,14 +939,6 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
 
     if (e.pointer == _primaryPointer) {
       _cancelLongPress();
-      if (_nativeTouchActive) {
-        final remotePos = ffi.cursorModel.getRemotePosInRect(e.localPosition) ??
-            _lastNativeTouchRemotePos;
-        _nativeTouchActive = false;
-        _primaryPointer = null;
-        _sendNativeTouch('pan_end', remotePos);
-        return;
-      }
       final wasDragging = _dragging;
       final wasLongPress = _longPressFired;
       final upPos = e.localPosition;
@@ -934,6 +965,12 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
   }
 
   void _onPointerCancel(PointerCancelEvent e) {
+    final nativeSlot = _nativeSlots.remove(e.pointer);
+    if (nativeSlot != null) {
+      final lastPos = _nativeLastRemotePos.remove(nativeSlot) ?? Offset.zero;
+      _sendNativeTouch('pan_end', nativeSlot, lastPos);
+      return;
+    }
     if (!_pointers.containsKey(e.pointer)) return;
     _resetAll(releaseLeftIfDragging: true);
   }

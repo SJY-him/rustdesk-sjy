@@ -1496,17 +1496,48 @@ mod win_touch {
         }
     }
 
-    struct TouchState {
-        initialized: bool,
+    const MAX_TOUCH_CONTACTS: usize = 10;
+    const MULTI_TOUCH_MAGIC: i32 = 0x4000_0000;
+
+    #[inline]
+    fn decode_touch_x(encoded_x: i32) -> (usize, i32) {
+        if (encoded_x & MULTI_TOUCH_MAGIC) != 0 && encoded_x >= 0 {
+            let slot = ((encoded_x >> 24) & 0x0F) as usize;
+            let raw24 = encoded_x & 0x00FF_FFFF;
+            let real_x = (raw24 << 8) >> 8;
+            (slot.min(MAX_TOUCH_CONTACTS - 1), real_x)
+        } else {
+            (0, encoded_x)
+        }
+    }
+
+    #[derive(Copy, Clone)]
+    struct ContactSlot {
         active: bool,
-        mouse_fallback: bool,
-        ignore_until_up: bool,
+        x: i32,
+        y: i32,
         down_x: i32,
         down_y: i32,
         down_at: Option<Instant>,
         moved_past_slop: bool,
-        last_x: i32,
-        last_y: i32,
+    }
+
+    const EMPTY_SLOT: ContactSlot = ContactSlot {
+        active: false,
+        x: 0,
+        y: 0,
+        down_x: 0,
+        down_y: 0,
+        down_at: None,
+        moved_past_slop: false,
+    };
+
+    struct TouchState {
+        initialized: bool,
+        contacts: [ContactSlot; MAX_TOUCH_CONTACTS],
+        mouse_fallback: bool,
+        mouse_slot: usize,
+        ignore_slot: Option<usize>,
         last_inject_at: Option<Instant>,
         last_tap: Option<(i32, i32, Instant)>,
         heartbeat_started: bool,
@@ -1515,17 +1546,18 @@ mod win_touch {
         probed: bool,
     }
 
+    impl TouchState {
+        fn active_count(&self) -> usize {
+            self.contacts.iter().filter(|c| c.active).count()
+        }
+    }
+
     static TOUCH_STATE: Mutex<TouchState> = Mutex::new(TouchState {
         initialized: false,
-        active: false,
+        contacts: [EMPTY_SLOT; MAX_TOUCH_CONTACTS],
         mouse_fallback: false,
-        ignore_until_up: false,
-        down_x: 0,
-        down_y: 0,
-        down_at: None,
-        moved_past_slop: false,
-        last_x: 0,
-        last_y: 0,
+        mouse_slot: 0,
+        ignore_slot: None,
         last_inject_at: None,
         last_tap: None,
         heartbeat_started: false,
@@ -1534,7 +1566,7 @@ mod win_touch {
         probed: false,
     });
 
-    fn make_touch_info(x: i32, y: i32, flags: u32) -> PointerTouchInfo {
+    fn make_touch_info(pointer_id: u32, x: i32, y: i32, flags: u32) -> PointerTouchInfo {
         let (vx, vy, vw, vh) = unsafe {
             (
                 GetSystemMetrics(SM_XVIRTUALSCREEN),
@@ -1555,7 +1587,7 @@ mod win_touch {
         PointerTouchInfo {
             pointer_info: PointerInfo {
                 pointer_type: PT_TOUCH,
-                pointer_id: 0,
+                pointer_id,
                 frame_id: 0,
                 pointer_flags: flags,
                 source_device: ptr::null_mut(),
@@ -1593,7 +1625,7 @@ mod win_touch {
         thread::spawn(|| loop {
             thread::sleep(Duration::from_millis(30));
             let need_ping = if let Ok(st) = TOUCH_STATE.lock() {
-                st.active
+                st.active_count() > 0
                     && st
                         .last_inject_at
                         .map(|t| t.elapsed() >= Duration::from_millis(45))
@@ -1606,16 +1638,9 @@ mod win_touch {
             }
             crate::platform::windows::try_change_desktop();
             if let Ok(mut st) = TOUCH_STATE.lock() {
-                if st.active {
-                    let (lx, ly) = (st.last_x, st.last_y);
-                    // Never re-initialize from heartbeat (which would cancel active touch).
-                    if inject_raw(
-                        &mut st,
-                        lx,
-                        ly,
-                        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-                        false,
-                    ) {
+                if st.active_count() > 0 {
+                    // Never re-initialize from heartbeat (which would cancel active contacts).
+                    if inject_frame(&mut st, None, false) {
                         st.last_inject_at = Some(Instant::now());
                     }
                 }
@@ -1640,7 +1665,7 @@ mod win_touch {
         }
         if !state.initialized {
             if let Some(init_fn) = state.init_fn {
-                let ok = unsafe { init_fn(10, TOUCH_FEEDBACK_DEFAULT) };
+                let ok = unsafe { init_fn(MAX_TOUCH_CONTACTS as u32, TOUCH_FEEDBACK_DEFAULT) };
                 if ok != 0 {
                     state.initialized = true;
                 }
@@ -1649,260 +1674,315 @@ mod win_touch {
         state.initialized && state.inject_fn.is_some()
     }
 
-    fn inject_raw(
+    /// Inject all currently active touch contacts atomically in one frame.
+    /// `changed`: optional `(slot, flags)` for the contact transitioning DOWN/UPDATE/UP.
+    fn inject_frame(
         state: &mut TouchState,
-        x: i32,
-        y: i32,
-        flags: u32,
+        changed: Option<(usize, u32)>,
         allow_reinit: bool,
     ) -> bool {
         if !ensure_loaded(state) {
             return false;
         }
-        let info = make_touch_info(x, y, flags);
+        let mut batch: Vec<PointerTouchInfo> = Vec::with_capacity(MAX_TOUCH_CONTACTS);
+        for slot in 0..MAX_TOUCH_CONTACTS {
+            if let Some((cslot, cflags)) = changed {
+                if cslot == slot {
+                    let c = state.contacts[slot];
+                    batch.push(make_touch_info(slot as u32, c.x, c.y, cflags));
+                    continue;
+                }
+            }
+            let c = state.contacts[slot];
+            if c.active {
+                batch.push(make_touch_info(
+                    slot as u32,
+                    c.x,
+                    c.y,
+                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                ));
+            }
+        }
+        if batch.is_empty() {
+            return true;
+        }
         let inject_fn = match state.inject_fn {
             Some(f) => f,
             None => return false,
         };
-        let ok = unsafe { inject_fn(1, &info as *const PointerTouchInfo) };
+        let ok = unsafe { inject_fn(batch.len() as u32, batch.as_ptr()) };
         if ok != 0 {
             return true;
         }
-        // Retry re-initialization only on DOWN (never mid-stroke, which cancels the active touch).
+        // Retry re-initialization only when starting a fresh single touch (never mid-stroke).
         if allow_reinit {
             if let Some(init_fn) = state.init_fn {
-                if unsafe { init_fn(10, TOUCH_FEEDBACK_DEFAULT) } != 0 {
+                if unsafe { init_fn(MAX_TOUCH_CONTACTS as u32, TOUCH_FEEDBACK_DEFAULT) } != 0 {
                     state.initialized = true;
-                    return unsafe { inject_fn(1, &info as *const PointerTouchInfo) } != 0;
+                    return unsafe { inject_fn(batch.len() as u32, batch.as_ptr()) } != 0;
                 }
             }
         }
         false
     }
 
-    pub fn touch_down(x: i32, y: i32) {
+    pub fn touch_down(encoded_x: i32, y: i32) {
         mark_remote_touch();
         crate::platform::windows::try_change_desktop();
-        let (use_mouse, ht, root_ht) = is_non_client_chrome(x, y);
+        let (slot, x) = decode_touch_x(encoded_x);
+
         if let Ok(mut state) = TOUCH_STATE.lock() {
-            state.ignore_until_up = false;
+            if state.ignore_slot == Some(slot) {
+                state.ignore_slot = None;
+            }
             if state.mouse_fallback {
-                if let Ok(mut en) = super::ENIGO.lock() {
-                    en.mouse_up(super::MouseButton::Left);
+                if slot == state.mouse_slot {
+                    if let Ok(mut en) = super::ENIGO.lock() {
+                        en.mouse_up(super::MouseButton::Left);
+                    }
+                    state.mouse_fallback = false;
+                } else {
+                    return;
                 }
-                state.mouse_fallback = false;
-            }
-            if state.active {
-                let (lx, ly) = (state.last_x, state.last_y);
-                let _ = inject_raw(&mut state, lx, ly, POINTER_FLAG_UP, false);
-                state.active = false;
-            }
-            if use_mouse {
-                state.last_tap = None;
-                trace_log(&format!("DOWN mouse ({},{}) ht={} root_ht={}", x, y, ht, root_ht));
-                if let Ok(mut en) = super::ENIGO.lock() {
-                    en.mouse_move_to(x, y);
-                }
-                thread::sleep(Duration::from_millis(5));
-                if let Ok(mut en) = super::ENIGO.lock() {
-                    let _ = en.mouse_down(super::MouseButton::Left);
-                }
-                state.mouse_fallback = true;
-                state.last_x = x;
-                state.last_y = y;
-                return;
             }
 
-            // Snap 2nd tap of a quick finger double-tap to 1st tap's exact coordinates
-            // so Windows (SM_CXDOUBLECLK = 4px) and desktop organizers (e.g. Coodesker)
-            // reliably launch shortcuts and folders.
+            // If this specific slot was somehow still active, end it first.
+            if state.contacts[slot].active {
+                let _ = inject_frame(&mut state, Some((slot, POINTER_FLAG_UP)), false);
+                state.contacts[slot].active = false;
+            }
+
+            let active_before = state.active_count();
+
+            // Single-finger special handling (titlebar chrome + desktop/Coodesker double-tap)
             let mut tx = x;
             let mut ty = y;
             let mut snapped = false;
-            if let Some((px, py, prev_up_at)) = state.last_tap.take() {
-                let elapsed = prev_up_at.elapsed();
-                if elapsed <= Duration::from_millis(DOUBLE_TAP_WINDOW_MS)
-                    && (x - px).abs() <= DOUBLE_TAP_SNAP_PX
-                    && (y - py).abs() <= DOUBLE_TAP_SNAP_PX
-                {
-                    tx = px;
-                    ty = py;
-                    snapped = true;
-                    // Ensure at least 20ms separation between Tap 1 UP and Tap 2 DOWN
-                    if elapsed < Duration::from_millis(20) {
-                        thread::sleep(Duration::from_millis(20) - elapsed);
+            if active_before == 0 {
+                let (use_mouse, ht, root_ht) = is_non_client_chrome(x, y);
+                if use_mouse {
+                    state.last_tap = None;
+                    trace_log(&format!("DOWN mouse slot={} ({},{}) ht={} root_ht={}", slot, x, y, ht, root_ht));
+                    if let Ok(mut en) = super::ENIGO.lock() {
+                        en.mouse_move_to(x, y);
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                    if let Ok(mut en) = super::ENIGO.lock() {
+                        let _ = en.mouse_down(super::MouseButton::Left);
+                    }
+                    state.mouse_fallback = true;
+                    state.mouse_slot = slot;
+                    return;
+                }
+
+                if let Some((px, py, prev_up_at)) = state.last_tap.take() {
+                    let elapsed = prev_up_at.elapsed();
+                    if elapsed <= Duration::from_millis(DOUBLE_TAP_WINDOW_MS)
+                        && (x - px).abs() <= DOUBLE_TAP_SNAP_PX
+                        && (y - py).abs() <= DOUBLE_TAP_SNAP_PX
+                    {
+                        tx = px;
+                        ty = py;
+                        snapped = true;
+                        if elapsed < Duration::from_millis(20) {
+                            thread::sleep(Duration::from_millis(20) - elapsed);
+                        }
+                    }
+                }
+
+                let (is_shell_icon, cls, proc_path) = is_desktop_or_shell_icon_window(tx, ty);
+                if snapped && is_shell_icon {
+                    trace_log(&format!(
+                        "DBLCLK shell-mouse ({},{})->({},{}) cls={} proc={}",
+                        x, y, tx, ty, cls, proc_path
+                    ));
+                    if let Ok(mut en) = super::ENIGO.lock() {
+                        en.mouse_move_to(tx, ty);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                    if let Ok(mut en) = super::ENIGO.lock() {
+                        let _ = en.mouse_down(super::MouseButton::Left);
+                        en.mouse_up(super::MouseButton::Left);
+                    }
+                    thread::sleep(Duration::from_millis(35));
+                    if let Ok(mut en) = super::ENIGO.lock() {
+                        let _ = en.mouse_down(super::MouseButton::Left);
+                        en.mouse_up(super::MouseButton::Left);
+                    }
+                    state.ignore_slot = Some(slot);
+                    state.last_tap = None;
+                    return;
+                }
+            } else {
+                // Multi-finger gesture started: disable single-finger double-tap & deadzone
+                // so pinch-zoom/rotate responds immediately down to 1px.
+                state.last_tap = None;
+                for c in state.contacts.iter_mut() {
+                    if c.active {
+                        c.moved_past_slop = true;
                     }
                 }
             }
 
-            let (is_shell_icon, cls, proc_path) = is_desktop_or_shell_icon_window(tx, ty);
-            if snapped && is_shell_icon {
-                trace_log(&format!(
-                    "DBLCLK shell-mouse ({},{})->({},{}) cls={} proc={}",
-                    x, y, tx, ty, cls, proc_path
-                ));
-                if let Ok(mut en) = super::ENIGO.lock() {
-                    en.mouse_move_to(tx, ty);
-                }
-                thread::sleep(Duration::from_millis(10));
-                if let Ok(mut en) = super::ENIGO.lock() {
-                    let _ = en.mouse_down(super::MouseButton::Left);
-                    en.mouse_up(super::MouseButton::Left);
-                }
-                thread::sleep(Duration::from_millis(35));
-                if let Ok(mut en) = super::ENIGO.lock() {
-                    let _ = en.mouse_down(super::MouseButton::Left);
-                    en.mouse_up(super::MouseButton::Left);
-                }
-                state.active = false;
-                state.mouse_fallback = false;
-                state.ignore_until_up = true;
-                state.down_at = None;
-                state.last_tap = None;
-                return;
-            }
-
             ensure_heartbeat(&mut state);
-            let ok = inject_raw(
+            state.contacts[slot].x = tx;
+            state.contacts[slot].y = ty;
+            let ok = inject_frame(
                 &mut state,
-                tx,
-                ty,
-                POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-                true,
+                Some((
+                    slot,
+                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                )),
+                active_before == 0,
             );
             trace_log(&format!(
-                "DOWN touch ({},{})->({},{}) snap={} cls={} ht={} root_ht={} ok={}",
-                x, y, tx, ty, snapped, cls, ht, root_ht, ok
+                "DOWN touch slot={} active_before={} ({},{})->({},{}) snap={} ok={}",
+                slot, active_before, x, y, tx, ty, snapped, ok
             ));
             if ok {
                 let now = Instant::now();
-                state.active = true;
-                state.down_x = tx;
-                state.down_y = ty;
-                state.down_at = Some(now);
-                state.moved_past_slop = false;
-                state.last_x = tx;
-                state.last_y = ty;
+                state.contacts[slot] = ContactSlot {
+                    active: true,
+                    x: tx,
+                    y: ty,
+                    down_x: tx,
+                    down_y: ty,
+                    down_at: if snapped || active_before > 0 { None } else { Some(now) },
+                    moved_past_slop: active_before > 0,
+                };
                 state.last_inject_at = Some(now);
-                // Keep snapped flag implicitly cleared: if this was a double-tap,
-                // don't chain a 3rd tap onto it.
-                if snapped {
-                    state.down_at = None;
-                }
             }
         }
     }
 
-    pub fn touch_move(x: i32, y: i32) {
+    pub fn touch_move(encoded_x: i32, y: i32) {
         mark_remote_touch();
         crate::platform::windows::try_change_desktop();
+        let (slot, x) = decode_touch_x(encoded_x);
+
         if let Ok(mut state) = TOUCH_STATE.lock() {
-            if state.ignore_until_up {
+            if state.ignore_slot == Some(slot) {
                 return;
             }
             if state.mouse_fallback {
-                if let Ok(mut en) = super::ENIGO.lock() {
-                    en.mouse_move_to(x, y);
+                if slot == state.mouse_slot {
+                    if let Ok(mut en) = super::ENIGO.lock() {
+                        en.mouse_move_to(x, y);
+                    }
                 }
-                state.last_x = x;
-                state.last_y = y;
                 return;
             }
-            if !state.active {
+            if !state.contacts[slot].active {
+                let active_before = state.active_count();
                 ensure_heartbeat(&mut state);
-                if inject_raw(
+                state.contacts[slot].x = x;
+                state.contacts[slot].y = y;
+                if inject_frame(
                     &mut state,
-                    x,
-                    y,
-                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-                    true,
+                    Some((
+                        slot,
+                        POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                    )),
+                    active_before == 0,
                 ) {
-                    state.active = true;
-                    state.down_x = x;
-                    state.down_y = y;
-                    state.moved_past_slop = false;
-                    state.last_x = x;
-                    state.last_y = y;
-                    state.last_inject_at = Some(Instant::now());
+                    let now = Instant::now();
+                    state.contacts[slot] = ContactSlot {
+                        active: true,
+                        x,
+                        y,
+                        down_x: x,
+                        down_y: y,
+                        down_at: None,
+                        moved_past_slop: active_before > 0,
+                    };
+                    state.last_inject_at = Some(now);
                 }
                 return;
             }
 
-            if !state.moved_past_slop {
-                if (x - state.down_x).abs() <= HOLD_JITTER_SLOP_PX
-                    && (y - state.down_y).abs() <= HOLD_JITTER_SLOP_PX
+            let active_count = state.active_count();
+            if active_count == 1 && !state.contacts[slot].moved_past_slop {
+                if (x - state.contacts[slot].down_x).abs() <= HOLD_JITTER_SLOP_PX
+                    && (y - state.contacts[slot].down_y).abs() <= HOLD_JITTER_SLOP_PX
                 {
-                    // Suppress micro-jitter while holding finger still.
                     return;
                 }
-                state.moved_past_slop = true;
+                state.contacts[slot].moved_past_slop = true;
             }
 
-            if inject_raw(
+            state.contacts[slot].x = x;
+            state.contacts[slot].y = y;
+            if inject_frame(
                 &mut state,
-                x,
-                y,
-                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                Some((
+                    slot,
+                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                )),
                 false,
             ) {
-                state.last_x = x;
-                state.last_y = y;
                 state.last_inject_at = Some(Instant::now());
             }
         }
     }
 
-    pub fn touch_up(x: i32, y: i32) {
+    pub fn touch_up(encoded_x: i32, y: i32) {
         mark_remote_touch();
         crate::platform::windows::try_change_desktop();
+        let (slot, x) = decode_touch_x(encoded_x);
+
         if let Ok(mut state) = TOUCH_STATE.lock() {
-            if state.ignore_until_up {
-                state.ignore_until_up = false;
+            if state.ignore_slot == Some(slot) {
+                state.ignore_slot = None;
                 return;
             }
             if state.mouse_fallback {
-                if let Ok(mut en) = super::ENIGO.lock() {
-                    en.mouse_move_to(x, y);
-                    en.mouse_up(super::MouseButton::Left);
+                if slot == state.mouse_slot {
+                    if let Ok(mut en) = super::ENIGO.lock() {
+                        en.mouse_move_to(x, y);
+                        en.mouse_up(super::MouseButton::Left);
+                    }
+                    state.mouse_fallback = false;
                 }
-                state.mouse_fallback = false;
-                state.last_x = x;
-                state.last_y = y;
                 return;
             }
-            if state.active {
-                let (ux, uy) = if state.moved_past_slop {
-                    (x, y)
+            if state.contacts[slot].active {
+                let active_count = state.active_count();
+                let c = state.contacts[slot];
+                let (ux, uy) = if active_count == 1 && !c.moved_past_slop {
+                    (c.down_x, c.down_y)
                 } else {
-                    (state.down_x, state.down_y)
+                    (x, y)
                 };
-                // Ensure a minimum 15ms contact dwell so Windows shell always registers ultra-fast taps.
-                if let Some(down_at) = state.down_at {
-                    let dwell = down_at.elapsed();
-                    if dwell < Duration::from_millis(15) {
-                        thread::sleep(Duration::from_millis(15) - dwell);
+                if active_count == 1 {
+                    if let Some(down_at) = c.down_at {
+                        let dwell = down_at.elapsed();
+                        if dwell < Duration::from_millis(15) {
+                            thread::sleep(Duration::from_millis(15) - dwell);
+                        }
                     }
                 }
-                let _ = inject_raw(&mut state, ux, uy, POINTER_FLAG_UP, false);
-                let is_quick_tap = (x - state.down_x).abs() <= 24
-                    && (y - state.down_y).abs() <= 24
-                    && state
-                        .down_at
+                state.contacts[slot].x = ux;
+                state.contacts[slot].y = uy;
+                let _ = inject_frame(&mut state, Some((slot, POINTER_FLAG_UP)), false);
+                let is_quick_tap = active_count == 1
+                    && (x - c.down_x).abs() <= 24
+                    && (y - c.down_y).abs() <= 24
+                    && c.down_at
                         .map(|d| d.elapsed() <= Duration::from_millis(450))
                         .unwrap_or(false);
                 trace_log(&format!(
-                    "UP touch ({},{}) moved={} quick_tap={}",
-                    ux, uy, state.moved_past_slop, is_quick_tap
+                    "UP touch slot={} active_count={} ({},{}) quick_tap={}",
+                    slot, active_count, ux, uy, is_quick_tap
                 ));
                 if is_quick_tap {
                     state.last_tap = Some((ux, uy, Instant::now()));
                 }
-                state.active = false;
-                state.down_at = None;
-                state.moved_past_slop = false;
-                state.last_x = ux;
-                state.last_y = uy;
-                state.last_inject_at = None;
+                state.contacts[slot] = EMPTY_SLOT;
+                if state.active_count() == 0 {
+                    state.last_inject_at = None;
+                } else {
+                    state.last_inject_at = Some(Instant::now());
+                }
             }
         }
     }
