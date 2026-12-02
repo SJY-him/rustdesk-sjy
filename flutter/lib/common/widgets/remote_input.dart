@@ -636,10 +636,14 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
 
   static const int _maxNativeSlots = 10;
   static const int _multiTouchMagic = 0x40000000;
+  static const int _penMagic = 0x60000000;
 
   final Map<int, Offset> _pointers = {};
   final Map<int, int> _nativeSlots = {};
   final Map<int, Offset> _nativeLastRemotePos = {};
+  int? _nativePenPointer;
+  Offset _nativePenLastRemotePos = Offset.zero;
+  bool _nativePenEraser = false;
   int? _primaryPointer;
   Offset _downPos = Offset.zero;
   bool _dragging = false;
@@ -667,6 +671,44 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
     return _multiTouchMagic | ((slot & 0x0F) << 24) | (x & 0x00FFFFFF);
   }
 
+  int _encodePenX(int x, {bool eraser = false}) {
+    final flags = eraser ? 1 : 0;
+    return _penMagic | ((flags & 0x0F) << 24) | (x & 0x00FFFFFF);
+  }
+
+  int _encodePenY(int y, int pressure10) {
+    return ((pressure10 & 0x3FF) << 20) | (y & 0x000FFFFF);
+  }
+
+  int _extractPenPressure(PointerEvent e) {
+    if (e.pressureMax > e.pressureMin) {
+      final norm =
+          ((e.pressure - e.pressureMin) / (e.pressureMax - e.pressureMin))
+              .clamp(0.0, 1.0);
+      return (norm * 1023).round().clamp(1, 1023);
+    }
+    return 512;
+  }
+
+  bool _isStylusKind(PointerDeviceKind kind) =>
+      kind == PointerDeviceKind.stylus ||
+      kind == PointerDeviceKind.invertedStylus;
+
+  void _sendNativePen(String type, Offset remotePos, int pressure10,
+      {bool eraser = false}) {
+    if (ffi.ffiModel.viewOnly || !ffi.ffiModel.keyboard) return;
+    _nativePenLastRemotePos = remotePos;
+    unawaited(bind.sessionSendPointer(
+      sessionId: ffi.sessionId,
+      msg: json.encode(
+        PointerEventToRust(kPointerEventKindTouch, type, {
+          'x': _encodePenX(remotePos.dx.round(), eraser: eraser),
+          'y': _encodePenY(remotePos.dy.round(), pressure10),
+        }).toJson(),
+      ),
+    ));
+  }
+
   void _sendNativeTouch(String type, int slot, Offset remotePos) {
     if (ffi.ffiModel.viewOnly || !ffi.ffiModel.keyboard) return;
     _nativeLastRemotePos[slot] = remotePos;
@@ -682,6 +724,13 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
   }
 
   void _releaseAllNativeTouches() {
+    if (_nativePenPointer != null) {
+      final lastPos = _nativePenLastRemotePos;
+      final eraser = _nativePenEraser;
+      _nativePenPointer = null;
+      _nativePenEraser = false;
+      _sendNativePen('pan_end', lastPos, 0, eraser: eraser);
+    }
     if (_nativeSlots.isEmpty) return;
     final entries = _nativeSlots.entries.toList();
     _nativeSlots.clear();
@@ -752,10 +801,18 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
       IosPointerLock.instance.isUsingTouch.value = true;
     }
 
-    // True 10-finger native Windows multi-touch forwarding
+    // True native Windows Ink (PT_PEN) for Apple Pencil + 10-finger multi-touch for fingers
     if (_useNativeWindowsTouch) {
       final remotePos = ffi.cursorModel.getRemotePosInRect(e.localPosition);
       if (remotePos == null) return;
+      if (_isStylusKind(e.kind)) {
+        final eraser = e.kind == PointerDeviceKind.invertedStylus;
+        _nativePenPointer = e.pointer;
+        _nativePenEraser = eraser;
+        _sendNativePen('pan_start', remotePos, _extractPenPressure(e),
+            eraser: eraser);
+        return;
+      }
       final slot = _allocNativeSlot(e.pointer);
       if (slot == null) return;
       _sendNativeTouch('pan_start', slot, remotePos);
@@ -818,11 +875,24 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
   }
 
   void _onPointerMove(PointerMoveEvent e) {
+    if (_nativePenPointer == e.pointer) {
+      final remotePos = ffi.cursorModel.getRemotePosInRect(e.localPosition);
+      if (remotePos != null) {
+        _sendNativePen('pan_update', remotePos, _extractPenPressure(e),
+            eraser: _nativePenEraser);
+      }
+      return;
+    }
     final nativeSlot = _nativeSlots[e.pointer];
     if (nativeSlot != null) {
       final remotePos = ffi.cursorModel.getRemotePosInRect(e.localPosition);
       if (remotePos != null) {
-        _sendNativeTouch('pan_update', nativeSlot, remotePos);
+        final last = _nativeLastRemotePos[nativeSlot];
+        if (last == null ||
+            last.dx.round() != remotePos.dx.round() ||
+            last.dy.round() != remotePos.dy.round()) {
+          _sendNativeTouch('pan_update', nativeSlot, remotePos);
+        }
       }
       return;
     }
@@ -905,6 +975,15 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
   }
 
   void _onPointerUp(PointerUpEvent e) {
+    if (_nativePenPointer == e.pointer) {
+      final remotePos = ffi.cursorModel.getRemotePosInRect(e.localPosition) ??
+          _nativePenLastRemotePos;
+      final eraser = _nativePenEraser;
+      _nativePenPointer = null;
+      _nativePenEraser = false;
+      _sendNativePen('pan_end', remotePos, 0, eraser: eraser);
+      return;
+    }
     final nativeSlot = _nativeSlots.remove(e.pointer);
     if (nativeSlot != null) {
       final remotePos = ffi.cursorModel.getRemotePosInRect(e.localPosition) ??
@@ -965,6 +1044,14 @@ class _DirectTouchSurfaceState extends State<_DirectTouchSurface> {
   }
 
   void _onPointerCancel(PointerCancelEvent e) {
+    if (_nativePenPointer == e.pointer) {
+      final lastPos = _nativePenLastRemotePos;
+      final eraser = _nativePenEraser;
+      _nativePenPointer = null;
+      _nativePenEraser = false;
+      _sendNativePen('pan_end', lastPos, 0, eraser: eraser);
+      return;
+    }
     final nativeSlot = _nativeSlots.remove(e.pointer);
     if (nativeSlot != null) {
       final lastPos = _nativeLastRemotePos.remove(nativeSlot) ?? Offset.zero;

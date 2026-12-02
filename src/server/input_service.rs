@@ -1266,11 +1266,17 @@ mod win_touch {
     }
 
     const PT_TOUCH: u32 = 0x0000_0002;
+    const PT_PEN: u32 = 0x0000_0003;
     const TOUCH_FEEDBACK_DEFAULT: u32 = 0x0000_0001;
+    const POINTER_FEEDBACK_DEFAULT: u32 = 0x0000_0001;
     const TOUCH_FLAG_NONE: u32 = 0x0000_0000;
     const TOUCH_MASK_CONTACTAREA: u32 = 0x0000_0001;
     const TOUCH_MASK_ORIENTATION: u32 = 0x0000_0002;
     const TOUCH_MASK_PRESSURE: u32 = 0x0000_0004;
+
+    const PEN_FLAG_NONE: u32 = 0x0000_0000;
+    const PEN_FLAG_ERASER: u32 = 0x0000_0004;
+    const PEN_MASK_PRESSURE: u32 = 0x0000_0001;
 
     const POINTER_FLAG_INRANGE: u32 = 0x0000_0002;
     const POINTER_FLAG_INCONTACT: u32 = 0x0000_0004;
@@ -1287,14 +1293,14 @@ mod win_touch {
     const SMTO_ABORTIFHUNG: u32 = 0x0002;
     const GA_ROOT: u32 = 2;
 
-    // Fingertip micro-jitter deadzone (18 physical px on 2560x1600 = ~12 logical px)
-    // so normal taps never turn into mini-drags and always register for double-tap.
-    const HOLD_JITTER_SLOP_PX: i32 = 18;
+    // Small slop applied ONLY on Desktop/Explorer/Coodesker icon lists so tapping
+    // shortcuts never jitters into a drag; normal canvases & pen have ZERO slop (0px).
+    const SHELL_HOLD_SLOP_PX: i32 = 10;
     // Balanced contact half-size (clamped to screen bounds) for accurate tapping.
-    const CONTACT_HALF_SIZE_PX: i32 = 6;
-    // Generous finger double-tap snap window for high-DPI screens (2560x1600).
-    const DOUBLE_TAP_SNAP_PX: i32 = 64;
-    const DOUBLE_TAP_WINDOW_MS: u64 = 550;
+    const CONTACT_HALF_SIZE_PX: i32 = 5;
+    // Double-tap snap applied ONLY on Desktop/Explorer/Coodesker icon lists (never in drawing/apps).
+    const DOUBLE_TAP_SNAP_PX: i32 = 56;
+    const DOUBLE_TAP_WINDOW_MS: u64 = 480;
 
     #[repr(C)]
     #[derive(Copy, Clone, Default)]
@@ -1345,8 +1351,37 @@ mod win_touch {
         pressure: u32,
     }
 
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct PointerPenInfo {
+        pointer_info: PointerInfo,
+        pen_flags: u32,
+        pen_mask: u32,
+        pressure: u32,
+        rotation: u32,
+        tilt_x: i32,
+        tilt_y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    union PointerTypeInfoUnion {
+        touch_info: PointerTouchInfo,
+        pen_info: PointerPenInfo,
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct PointerTypeInfo {
+        pointer_type: u32,
+        info: PointerTypeInfoUnion,
+    }
+
     type InitTouchInjectionFn = unsafe extern "system" fn(u32, u32) -> i32;
     type InjectTouchInputFn = unsafe extern "system" fn(u32, *const PointerTouchInfo) -> i32;
+    type CreateSyntheticPointerDeviceFn = unsafe extern "system" fn(u32, u32, u32) -> *mut c_void;
+    type InjectSyntheticPointerInputFn =
+        unsafe extern "system" fn(*mut c_void, *const PointerTypeInfo, u32) -> i32;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -1367,6 +1402,7 @@ mod win_touch {
         fn GetSystemMetrics(n_index: i32) -> i32;
         fn WindowFromPoint(point: Point) -> *mut c_void;
         fn GetAncestor(hwnd: *mut c_void, ga_flags: u32) -> *mut c_void;
+        fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
         fn GetClassNameW(hwnd: *mut c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
         fn SendMessageTimeoutW(
@@ -1454,60 +1490,87 @@ mod win_touch {
                 0,
                 lparam,
                 SMTO_ABORTIFHUNG,
-                50,
+                15,
                 &mut res as *mut usize,
             );
             if ok != 0 { res as isize } else { 0 }
         }
     }
 
-    fn is_non_client_chrome(x: i32, y: i32) -> (bool, isize, isize) {
+    fn is_non_client_chrome(x: i32, y: i32) -> bool {
         unsafe {
             let hwnd = WindowFromPoint(Point { x, y });
             if hwnd.is_null() {
-                return (false, 0, 0);
+                return false;
+            }
+            let root = GetAncestor(hwnd, GA_ROOT);
+            let check_rect_hwnd = if !root.is_null() { root } else { hwnd };
+            let mut rc = Rect::default();
+            if GetWindowRect(check_rect_hwnd, &mut rc as *mut Rect) != 0 {
+                // Fast path: if strictly inside the main window body (away from titlebar & edges),
+                // skip cross-process WM_NCHITTEST completely for zero-latency drawing & scrolling.
+                let near_top = y <= rc.top + 64;
+                let near_edge = x <= rc.left + 14 || x >= rc.right - 14 || y >= rc.bottom - 14;
+                if !near_top && !near_edge {
+                    return false;
+                }
             }
             let ht = query_ht(hwnd, x, y);
             if is_chrome_ht(ht) {
-                return (true, ht, ht);
+                return true;
             }
-            let root = GetAncestor(hwnd, GA_ROOT);
             if !root.is_null() && root != hwnd {
                 let root_ht = query_ht(root, x, y);
                 if is_chrome_ht(root_ht) {
-                    return (true, ht, root_ht);
+                    return true;
                 }
-                return (false, ht, root_ht);
             }
-            (false, ht, ht)
-        }
-    }
-
-    fn trace_log(msg: &str) {
-        if std::path::Path::new(r"D:\rustdesk-dev\ENABLE_TOUCH_LOG").exists() {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(r"D:\rustdesk-dev\touch_trace.log")
-            {
-                use std::io::Write;
-                let _ = writeln!(f, "{}", msg);
-            }
+            false
         }
     }
 
     const MAX_TOUCH_CONTACTS: usize = 10;
     const MULTI_TOUCH_MAGIC: i32 = 0x4000_0000;
+    const PEN_MAGIC_BIT: i32 = 0x2000_0000;
+
+    enum DecodedInput {
+        Touch { slot: usize, x: i32, y: i32 },
+        Pen { x: i32, y: i32, pressure: u32, eraser: bool },
+    }
 
     #[inline]
-    fn decode_touch_x(encoded_x: i32) -> (usize, i32) {
-        if (encoded_x & MULTI_TOUCH_MAGIC) != 0 && encoded_x >= 0 {
+    fn decode_input(encoded_x: i32, encoded_y: i32) -> DecodedInput {
+        if (encoded_x & (MULTI_TOUCH_MAGIC | PEN_MAGIC_BIT)) == (MULTI_TOUCH_MAGIC | PEN_MAGIC_BIT)
+            && encoded_x >= 0
+        {
+            let pen_flags = (encoded_x >> 24) & 0x0F;
+            let raw_x24 = encoded_x & 0x00FF_FFFF;
+            let real_x = (raw_x24 << 8) >> 8;
+            let pressure_10 = ((encoded_y >> 20) & 0x3FF) as u32;
+            let raw_y20 = encoded_y & 0x000F_FFFF;
+            let real_y = (raw_y20 << 12) >> 12;
+            let pressure = if pressure_10 == 0 { 512 } else { (pressure_10 + 1).min(1024) };
+            DecodedInput::Pen {
+                x: real_x,
+                y: real_y,
+                pressure,
+                eraser: (pen_flags & 1) != 0,
+            }
+        } else if (encoded_x & MULTI_TOUCH_MAGIC) != 0 && encoded_x >= 0 {
             let slot = ((encoded_x >> 24) & 0x0F) as usize;
             let raw24 = encoded_x & 0x00FF_FFFF;
             let real_x = (raw24 << 8) >> 8;
-            (slot.min(MAX_TOUCH_CONTACTS - 1), real_x)
+            DecodedInput::Touch {
+                slot: slot.min(MAX_TOUCH_CONTACTS - 1),
+                x: real_x,
+                y: encoded_y,
+            }
         } else {
-            (0, encoded_x)
+            DecodedInput::Touch {
+                slot: 0,
+                x: encoded_x,
+                y: encoded_y,
+            }
         }
     }
 
@@ -1520,6 +1583,7 @@ mod win_touch {
         down_y: i32,
         down_at: Option<Instant>,
         moved_past_slop: bool,
+        is_shell_icon: bool,
     }
 
     const EMPTY_SLOT: ContactSlot = ContactSlot {
@@ -1530,19 +1594,44 @@ mod win_touch {
         down_y: 0,
         down_at: None,
         moved_past_slop: false,
+        is_shell_icon: false,
+    };
+
+    #[derive(Copy, Clone)]
+    struct PenSlot {
+        active: bool,
+        x: i32,
+        y: i32,
+        pressure: u32,
+        eraser: bool,
+        mouse_fallback: bool,
+    }
+
+    const EMPTY_PEN: PenSlot = PenSlot {
+        active: false,
+        x: 0,
+        y: 0,
+        pressure: 512,
+        eraser: false,
+        mouse_fallback: false,
     };
 
     struct TouchState {
         initialized: bool,
         contacts: [ContactSlot; MAX_TOUCH_CONTACTS],
+        pen: PenSlot,
+        pen_device: usize, // HSYNTHETICPOINTERDEVICE as usize (Send-safe)
         mouse_fallback: bool,
         mouse_slot: usize,
         ignore_slot: Option<usize>,
         last_inject_at: Option<Instant>,
         last_tap: Option<(i32, i32, Instant)>,
+        vscreen: (i32, i32, i32, i32), // cached (vx, vy, max_x, max_y)
         heartbeat_started: bool,
         init_fn: Option<InitTouchInjectionFn>,
         inject_fn: Option<InjectTouchInputFn>,
+        create_synth_fn: Option<CreateSyntheticPointerDeviceFn>,
+        inject_synth_fn: Option<InjectSyntheticPointerInputFn>,
         probed: bool,
     }
 
@@ -1550,33 +1639,50 @@ mod win_touch {
         fn active_count(&self) -> usize {
             self.contacts.iter().filter(|c| c.active).count()
         }
+
+        fn refresh_vscreen(&mut self) {
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            let max_x = if vw > 0 { vx + vw - 1 } else { 65535 };
+            let max_y = if vh > 0 { vy + vh - 1 } else { 65535 };
+            self.vscreen = (vx, vy, max_x, max_y);
+        }
     }
 
     static TOUCH_STATE: Mutex<TouchState> = Mutex::new(TouchState {
         initialized: false,
         contacts: [EMPTY_SLOT; MAX_TOUCH_CONTACTS],
+        pen: EMPTY_PEN,
+        pen_device: 0,
         mouse_fallback: false,
         mouse_slot: 0,
         ignore_slot: None,
         last_inject_at: None,
         last_tap: None,
+        vscreen: (0, 0, 65535, 65535),
         heartbeat_started: false,
         init_fn: None,
         inject_fn: None,
+        create_synth_fn: None,
+        inject_synth_fn: None,
         probed: false,
     });
 
-    fn make_touch_info(pointer_id: u32, x: i32, y: i32, flags: u32) -> PointerTouchInfo {
-        let (vx, vy, vw, vh) = unsafe {
-            (
-                GetSystemMetrics(SM_XVIRTUALSCREEN),
-                GetSystemMetrics(SM_YVIRTUALSCREEN),
-                GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                GetSystemMetrics(SM_CYVIRTUALSCREEN),
-            )
-        };
-        let max_x = if vw > 0 { vx + vw - 1 } else { x + CONTACT_HALF_SIZE_PX };
-        let max_y = if vh > 0 { vy + vh - 1 } else { y + CONTACT_HALF_SIZE_PX };
+    #[inline]
+    fn make_touch_info(
+        vscreen: (i32, i32, i32, i32),
+        pointer_id: u32,
+        x: i32,
+        y: i32,
+        flags: u32,
+    ) -> PointerTouchInfo {
+        let (vx, vy, max_x, max_y) = vscreen;
         let cx = x.clamp(vx, max_x);
         let cy = y.clamp(vy, max_y);
         let left = (cx - CONTACT_HALF_SIZE_PX).max(vx);
@@ -1617,6 +1723,51 @@ mod win_touch {
         }
     }
 
+    #[inline]
+    fn make_pen_info(
+        vscreen: (i32, i32, i32, i32),
+        x: i32,
+        y: i32,
+        flags: u32,
+        pressure: u32,
+        eraser: bool,
+    ) -> PointerTypeInfo {
+        let (vx, vy, max_x, max_y) = vscreen;
+        let cx = x.clamp(vx, max_x);
+        let cy = y.clamp(vy, max_y);
+        PointerTypeInfo {
+            pointer_type: PT_PEN,
+            info: PointerTypeInfoUnion {
+                pen_info: PointerPenInfo {
+                    pointer_info: PointerInfo {
+                        pointer_type: PT_PEN,
+                        pointer_id: 0,
+                        frame_id: 0,
+                        pointer_flags: flags,
+                        source_device: ptr::null_mut(),
+                        hwnd_target: ptr::null_mut(),
+                        pt_pixel_location: Point { x: cx, y: cy },
+                        pt_himetric_location: Point::default(),
+                        pt_pixel_location_raw: Point::default(),
+                        pt_himetric_location_raw: Point::default(),
+                        dw_time: 0,
+                        history_count: 0,
+                        input_data: 0,
+                        dw_key_states: 0,
+                        performance_count: 0,
+                        button_change_type: 0,
+                    },
+                    pen_flags: if eraser { PEN_FLAG_ERASER } else { PEN_FLAG_NONE },
+                    pen_mask: PEN_MASK_PRESSURE,
+                    pressure: pressure.min(1024),
+                    rotation: 0,
+                    tilt_x: 0,
+                    tilt_y: 0,
+                },
+            },
+        }
+    }
+
     fn ensure_heartbeat(state: &mut TouchState) {
         if state.heartbeat_started {
             return;
@@ -1625,7 +1776,7 @@ mod win_touch {
         thread::spawn(|| loop {
             thread::sleep(Duration::from_millis(30));
             let need_ping = if let Ok(st) = TOUCH_STATE.lock() {
-                st.active_count() > 0
+                (st.active_count() > 0 || st.pen.active)
                     && st
                         .last_inject_at
                         .map(|t| t.elapsed() >= Duration::from_millis(45))
@@ -1638,31 +1789,61 @@ mod win_touch {
             }
             crate::platform::windows::try_change_desktop();
             if let Ok(mut st) = TOUCH_STATE.lock() {
+                let mut injected = false;
                 if st.active_count() > 0 {
-                    // Never re-initialize from heartbeat (which would cancel active contacts).
                     if inject_frame(&mut st, None, false) {
-                        st.last_inject_at = Some(Instant::now());
+                        injected = true;
                     }
+                }
+                if st.pen.active {
+                    let pen = st.pen;
+                    if inject_pen(
+                        &mut st,
+                        pen.x,
+                        pen.y,
+                        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                        pen.pressure,
+                        pen.eraser,
+                        false,
+                    ) {
+                        injected = true;
+                    }
+                }
+                if injected {
+                    st.last_inject_at = Some(Instant::now());
                 }
             }
         });
     }
 
-    fn ensure_loaded(state: &mut TouchState) -> bool {
-        if !state.probed {
-            state.probed = true;
-            unsafe {
-                let h = GetModuleHandleA(b"user32.dll\0".as_ptr());
-                if !h.is_null() {
-                    let p_init = GetProcAddress(h, b"InitializeTouchInjection\0".as_ptr());
-                    let p_inject = GetProcAddress(h, b"InjectTouchInput\0".as_ptr());
-                    if !p_init.is_null() && !p_inject.is_null() {
-                        state.init_fn = Some(std::mem::transmute(p_init));
-                        state.inject_fn = Some(std::mem::transmute(p_inject));
-                    }
+    fn probe_apis(state: &mut TouchState) {
+        if state.probed {
+            return;
+        }
+        state.probed = true;
+        unsafe {
+            let h = GetModuleHandleA(b"user32.dll\0".as_ptr());
+            if !h.is_null() {
+                let p_init = GetProcAddress(h, b"InitializeTouchInjection\0".as_ptr());
+                let p_inject = GetProcAddress(h, b"InjectTouchInput\0".as_ptr());
+                if !p_init.is_null() && !p_inject.is_null() {
+                    state.init_fn = Some(std::mem::transmute(p_init));
+                    state.inject_fn = Some(std::mem::transmute(p_inject));
+                }
+                let p_create_synth =
+                    GetProcAddress(h, b"CreateSyntheticPointerDevice\0".as_ptr());
+                let p_inject_synth =
+                    GetProcAddress(h, b"InjectSyntheticPointerInput\0".as_ptr());
+                if !p_create_synth.is_null() && !p_inject_synth.is_null() {
+                    state.create_synth_fn = Some(std::mem::transmute(p_create_synth));
+                    state.inject_synth_fn = Some(std::mem::transmute(p_inject_synth));
                 }
             }
         }
+    }
+
+    fn ensure_loaded(state: &mut TouchState) -> bool {
+        probe_apis(state);
         if !state.initialized {
             if let Some(init_fn) = state.init_fn {
                 let ok = unsafe { init_fn(MAX_TOUCH_CONTACTS as u32, TOUCH_FEEDBACK_DEFAULT) };
@@ -1672,6 +1853,52 @@ mod win_touch {
             }
         }
         state.initialized && state.inject_fn.is_some()
+    }
+
+    fn ensure_pen_loaded(state: &mut TouchState) -> bool {
+        probe_apis(state);
+        if state.pen_device == 0 {
+            if let Some(create_fn) = state.create_synth_fn {
+                let dev = unsafe { create_fn(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT) };
+                if !dev.is_null() {
+                    state.pen_device = dev as usize;
+                }
+            }
+        }
+        state.pen_device != 0 && state.inject_synth_fn.is_some()
+    }
+
+    fn inject_pen(
+        state: &mut TouchState,
+        x: i32,
+        y: i32,
+        flags: u32,
+        pressure: u32,
+        eraser: bool,
+        allow_reinit: bool,
+    ) -> bool {
+        if !ensure_pen_loaded(state) {
+            return false;
+        }
+        let info = make_pen_info(state.vscreen, x, y, flags, pressure, eraser);
+        let inject_fn = match state.inject_synth_fn {
+            Some(f) => f,
+            None => return false,
+        };
+        let dev = state.pen_device as *mut c_void;
+        if unsafe { inject_fn(dev, &info as *const PointerTypeInfo, 1) } != 0 {
+            return true;
+        }
+        if allow_reinit {
+            if let Some(create_fn) = state.create_synth_fn {
+                let new_dev = unsafe { create_fn(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT) };
+                if !new_dev.is_null() {
+                    state.pen_device = new_dev as usize;
+                    return unsafe { inject_fn(new_dev, &info as *const PointerTypeInfo, 1) } != 0;
+                }
+            }
+        }
+        false
     }
 
     /// Inject all currently active touch contacts atomically in one frame.
@@ -1684,18 +1911,20 @@ mod win_touch {
         if !ensure_loaded(state) {
             return false;
         }
+        let vscreen = state.vscreen;
         let mut batch: Vec<PointerTouchInfo> = Vec::with_capacity(MAX_TOUCH_CONTACTS);
         for slot in 0..MAX_TOUCH_CONTACTS {
             if let Some((cslot, cflags)) = changed {
                 if cslot == slot {
                     let c = state.contacts[slot];
-                    batch.push(make_touch_info(slot as u32, c.x, c.y, cflags));
+                    batch.push(make_touch_info(vscreen, slot as u32, c.x, c.y, cflags));
                     continue;
                 }
             }
             let c = state.contacts[slot];
             if c.active {
                 batch.push(make_touch_info(
+                    vscreen,
                     slot as u32,
                     c.x,
                     c.y,
@@ -1726,262 +1955,365 @@ mod win_touch {
         false
     }
 
-    pub fn touch_down(encoded_x: i32, y: i32) {
+    pub fn touch_down(encoded_x: i32, encoded_y: i32) {
         mark_remote_touch();
         crate::platform::windows::try_change_desktop();
-        let (slot, x) = decode_touch_x(encoded_x);
-
-        if let Ok(mut state) = TOUCH_STATE.lock() {
-            if state.ignore_slot == Some(slot) {
-                state.ignore_slot = None;
-            }
-            if state.mouse_fallback {
-                if slot == state.mouse_slot {
-                    if let Ok(mut en) = super::ENIGO.lock() {
-                        en.mouse_up(super::MouseButton::Left);
-                    }
-                    state.mouse_fallback = false;
-                } else {
-                    return;
-                }
-            }
-
-            // If this specific slot was somehow still active, end it first.
-            if state.contacts[slot].active {
-                let _ = inject_frame(&mut state, Some((slot, POINTER_FLAG_UP)), false);
-                state.contacts[slot].active = false;
-            }
-
-            let active_before = state.active_count();
-
-            // Single-finger special handling (titlebar chrome + desktop/Coodesker double-tap)
-            let mut tx = x;
-            let mut ty = y;
-            let mut snapped = false;
-            if active_before == 0 {
-                let (use_mouse, ht, root_ht) = is_non_client_chrome(x, y);
-                if use_mouse {
-                    state.last_tap = None;
-                    trace_log(&format!("DOWN mouse slot={} ({},{}) ht={} root_ht={}", slot, x, y, ht, root_ht));
-                    if let Ok(mut en) = super::ENIGO.lock() {
-                        en.mouse_move_to(x, y);
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                    if let Ok(mut en) = super::ENIGO.lock() {
-                        let _ = en.mouse_down(super::MouseButton::Left);
-                    }
-                    state.mouse_fallback = true;
-                    state.mouse_slot = slot;
-                    return;
-                }
-
-                if let Some((px, py, prev_up_at)) = state.last_tap.take() {
-                    let elapsed = prev_up_at.elapsed();
-                    if elapsed <= Duration::from_millis(DOUBLE_TAP_WINDOW_MS)
-                        && (x - px).abs() <= DOUBLE_TAP_SNAP_PX
-                        && (y - py).abs() <= DOUBLE_TAP_SNAP_PX
-                    {
-                        tx = px;
-                        ty = py;
-                        snapped = true;
-                        if elapsed < Duration::from_millis(20) {
-                            thread::sleep(Duration::from_millis(20) - elapsed);
+        match decode_input(encoded_x, encoded_y) {
+            DecodedInput::Pen { x, y, pressure, eraser } => {
+                if let Ok(mut state) = TOUCH_STATE.lock() {
+                    state.refresh_vscreen();
+                    if state.pen.mouse_fallback {
+                        if let Ok(mut en) = super::ENIGO.lock() {
+                            en.mouse_up(super::MouseButton::Left);
                         }
+                        state.pen.mouse_fallback = false;
                     }
-                }
-
-                let (is_shell_icon, cls, proc_path) = is_desktop_or_shell_icon_window(tx, ty);
-                if snapped && is_shell_icon {
-                    trace_log(&format!(
-                        "DBLCLK shell-mouse ({},{})->({},{}) cls={} proc={}",
-                        x, y, tx, ty, cls, proc_path
-                    ));
-                    if let Ok(mut en) = super::ENIGO.lock() {
-                        en.mouse_move_to(tx, ty);
+                    if state.pen.active {
+                        let p = state.pen;
+                        let _ = inject_pen(&mut state, p.x, p.y, POINTER_FLAG_UP, 0, p.eraser, false);
+                        state.pen.active = false;
                     }
-                    thread::sleep(Duration::from_millis(10));
-                    if let Ok(mut en) = super::ENIGO.lock() {
-                        let _ = en.mouse_down(super::MouseButton::Left);
-                        en.mouse_up(super::MouseButton::Left);
+                    if is_non_client_chrome(x, y) {
+                        if let Ok(mut en) = super::ENIGO.lock() {
+                            en.mouse_move_to(x, y);
+                            let _ = en.mouse_down(super::MouseButton::Left);
+                        }
+                        state.pen.mouse_fallback = true;
+                        return;
                     }
-                    thread::sleep(Duration::from_millis(35));
-                    if let Ok(mut en) = super::ENIGO.lock() {
-                        let _ = en.mouse_down(super::MouseButton::Left);
-                        en.mouse_up(super::MouseButton::Left);
-                    }
-                    state.ignore_slot = Some(slot);
-                    state.last_tap = None;
-                    return;
-                }
-            } else {
-                // Multi-finger gesture started: disable single-finger double-tap & deadzone
-                // so pinch-zoom/rotate responds immediately down to 1px.
-                state.last_tap = None;
-                for c in state.contacts.iter_mut() {
-                    if c.active {
-                        c.moved_past_slop = true;
-                    }
-                }
-            }
-
-            ensure_heartbeat(&mut state);
-            state.contacts[slot].x = tx;
-            state.contacts[slot].y = ty;
-            let ok = inject_frame(
-                &mut state,
-                Some((
-                    slot,
-                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-                )),
-                active_before == 0,
-            );
-            trace_log(&format!(
-                "DOWN touch slot={} active_before={} ({},{})->({},{}) snap={} ok={}",
-                slot, active_before, x, y, tx, ty, snapped, ok
-            ));
-            if ok {
-                let now = Instant::now();
-                state.contacts[slot] = ContactSlot {
-                    active: true,
-                    x: tx,
-                    y: ty,
-                    down_x: tx,
-                    down_y: ty,
-                    down_at: if snapped || active_before > 0 { None } else { Some(now) },
-                    moved_past_slop: active_before > 0,
-                };
-                state.last_inject_at = Some(now);
-            }
-        }
-    }
-
-    pub fn touch_move(encoded_x: i32, y: i32) {
-        mark_remote_touch();
-        crate::platform::windows::try_change_desktop();
-        let (slot, x) = decode_touch_x(encoded_x);
-
-        if let Ok(mut state) = TOUCH_STATE.lock() {
-            if state.ignore_slot == Some(slot) {
-                return;
-            }
-            if state.mouse_fallback {
-                if slot == state.mouse_slot {
-                    if let Ok(mut en) = super::ENIGO.lock() {
-                        en.mouse_move_to(x, y);
-                    }
-                }
-                return;
-            }
-            if !state.contacts[slot].active {
-                let active_before = state.active_count();
-                ensure_heartbeat(&mut state);
-                state.contacts[slot].x = x;
-                state.contacts[slot].y = y;
-                if inject_frame(
-                    &mut state,
-                    Some((
-                        slot,
-                        POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-                    )),
-                    active_before == 0,
-                ) {
-                    let now = Instant::now();
-                    state.contacts[slot] = ContactSlot {
-                        active: true,
+                    ensure_heartbeat(&mut state);
+                    if inject_pen(
+                        &mut state,
                         x,
                         y,
-                        down_x: x,
-                        down_y: y,
-                        down_at: None,
-                        moved_past_slop: active_before > 0,
-                    };
-                    state.last_inject_at = Some(now);
+                        POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                        pressure,
+                        eraser,
+                        true,
+                    ) {
+                        state.pen = PenSlot {
+                            active: true,
+                            x,
+                            y,
+                            pressure,
+                            eraser,
+                            mouse_fallback: false,
+                        };
+                        state.last_inject_at = Some(Instant::now());
+                    }
                 }
-                return;
             }
+            DecodedInput::Touch { slot, x, y } => {
+                if let Ok(mut state) = TOUCH_STATE.lock() {
+                    state.refresh_vscreen();
+                    if state.ignore_slot == Some(slot) {
+                        state.ignore_slot = None;
+                    }
+                    if state.mouse_fallback {
+                        if slot == state.mouse_slot {
+                            if let Ok(mut en) = super::ENIGO.lock() {
+                                en.mouse_up(super::MouseButton::Left);
+                            }
+                            state.mouse_fallback = false;
+                        } else {
+                            return;
+                        }
+                    }
 
-            let active_count = state.active_count();
-            if active_count == 1 && !state.contacts[slot].moved_past_slop {
-                if (x - state.contacts[slot].down_x).abs() <= HOLD_JITTER_SLOP_PX
-                    && (y - state.contacts[slot].down_y).abs() <= HOLD_JITTER_SLOP_PX
-                {
-                    return;
+                    // If this specific slot was somehow still active, end it first.
+                    if state.contacts[slot].active {
+                        let _ = inject_frame(&mut state, Some((slot, POINTER_FLAG_UP)), false);
+                        state.contacts[slot].active = false;
+                    }
+
+                    let active_before = state.active_count();
+                    let mut tx = x;
+                    let mut ty = y;
+                    let mut snapped = false;
+                    let mut is_shell_icon = false;
+
+                    if active_before == 0 {
+                        if is_non_client_chrome(x, y) {
+                            state.last_tap = None;
+                            if let Ok(mut en) = super::ENIGO.lock() {
+                                en.mouse_move_to(x, y);
+                                let _ = en.mouse_down(super::MouseButton::Left);
+                            }
+                            state.mouse_fallback = true;
+                            state.mouse_slot = slot;
+                            return;
+                        }
+
+                        // Check if tapping a Desktop/Explorer/Coodesker shortcut icon.
+                        // Double-tap snapping & hold slop ONLY apply to shell icon lists,
+                        // NEVER to drawing apps, browsers, editors, or general windows!
+                        let (shell, _, _) = is_desktop_or_shell_icon_window(x, y);
+                        is_shell_icon = shell;
+
+                        if is_shell_icon {
+                            if let Some((px, py, prev_up_at)) = state.last_tap.take() {
+                                let elapsed = prev_up_at.elapsed();
+                                if elapsed <= Duration::from_millis(DOUBLE_TAP_WINDOW_MS)
+                                    && (x - px).abs() <= DOUBLE_TAP_SNAP_PX
+                                    && (y - py).abs() <= DOUBLE_TAP_SNAP_PX
+                                {
+                                    tx = px;
+                                    ty = py;
+                                    snapped = true;
+                                }
+                            }
+                            if snapped {
+                                if let Ok(mut en) = super::ENIGO.lock() {
+                                    en.mouse_move_to(tx, ty);
+                                    let _ = en.mouse_down(super::MouseButton::Left);
+                                    en.mouse_up(super::MouseButton::Left);
+                                }
+                                thread::sleep(Duration::from_millis(25));
+                                if let Ok(mut en) = super::ENIGO.lock() {
+                                    let _ = en.mouse_down(super::MouseButton::Left);
+                                    en.mouse_up(super::MouseButton::Left);
+                                }
+                                state.ignore_slot = Some(slot);
+                                state.last_tap = None;
+                                return;
+                            }
+                        } else {
+                            state.last_tap = None;
+                        }
+                    } else {
+                        state.last_tap = None;
+                        for c in state.contacts.iter_mut() {
+                            if c.active {
+                                c.moved_past_slop = true;
+                            }
+                        }
+                    }
+
+                    ensure_heartbeat(&mut state);
+                    state.contacts[slot].x = tx;
+                    state.contacts[slot].y = ty;
+                    let ok = inject_frame(
+                        &mut state,
+                        Some((
+                            slot,
+                            POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                        )),
+                        active_before == 0,
+                    );
+                    if ok {
+                        let now = Instant::now();
+                        state.contacts[slot] = ContactSlot {
+                            active: true,
+                            x: tx,
+                            y: ty,
+                            down_x: tx,
+                            down_y: ty,
+                            down_at: if is_shell_icon && active_before == 0 {
+                                Some(now)
+                            } else {
+                                None
+                            },
+                            // ZERO slop outside Desktop/Explorer/Coodesker icons!
+                            moved_past_slop: !is_shell_icon || active_before > 0,
+                            is_shell_icon,
+                        };
+                        state.last_inject_at = Some(now);
+                    }
                 }
-                state.contacts[slot].moved_past_slop = true;
-            }
-
-            state.contacts[slot].x = x;
-            state.contacts[slot].y = y;
-            if inject_frame(
-                &mut state,
-                Some((
-                    slot,
-                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-                )),
-                false,
-            ) {
-                state.last_inject_at = Some(Instant::now());
             }
         }
     }
 
-    pub fn touch_up(encoded_x: i32, y: i32) {
+    pub fn touch_move(encoded_x: i32, encoded_y: i32) {
         mark_remote_touch();
-        crate::platform::windows::try_change_desktop();
-        let (slot, x) = decode_touch_x(encoded_x);
-
-        if let Ok(mut state) = TOUCH_STATE.lock() {
-            if state.ignore_slot == Some(slot) {
-                state.ignore_slot = None;
-                return;
-            }
-            if state.mouse_fallback {
-                if slot == state.mouse_slot {
-                    if let Ok(mut en) = super::ENIGO.lock() {
-                        en.mouse_move_to(x, y);
-                        en.mouse_up(super::MouseButton::Left);
+        match decode_input(encoded_x, encoded_y) {
+            DecodedInput::Pen { x, y, pressure, eraser } => {
+                if let Ok(mut state) = TOUCH_STATE.lock() {
+                    if state.pen.mouse_fallback {
+                        if let Ok(mut en) = super::ENIGO.lock() {
+                            en.mouse_move_to(x, y);
+                        }
+                        return;
                     }
-                    state.mouse_fallback = false;
+                    if !state.pen.active {
+                        state.refresh_vscreen();
+                        ensure_heartbeat(&mut state);
+                        if inject_pen(
+                            &mut state,
+                            x,
+                            y,
+                            POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                            pressure,
+                            eraser,
+                            true,
+                        ) {
+                            state.pen = PenSlot {
+                                active: true,
+                                x,
+                                y,
+                                pressure,
+                                eraser,
+                                mouse_fallback: false,
+                            };
+                            state.last_inject_at = Some(Instant::now());
+                        }
+                        return;
+                    }
+                    state.pen.x = x;
+                    state.pen.y = y;
+                    state.pen.pressure = pressure;
+                    state.pen.eraser = eraser;
+                    if inject_pen(
+                        &mut state,
+                        x,
+                        y,
+                        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                        pressure,
+                        eraser,
+                        false,
+                    ) {
+                        state.last_inject_at = Some(Instant::now());
+                    }
                 }
-                return;
             }
-            if state.contacts[slot].active {
-                let active_count = state.active_count();
-                let c = state.contacts[slot];
-                let (ux, uy) = if active_count == 1 && !c.moved_past_slop {
-                    (c.down_x, c.down_y)
-                } else {
-                    (x, y)
-                };
-                if active_count == 1 {
-                    if let Some(down_at) = c.down_at {
-                        let dwell = down_at.elapsed();
-                        if dwell < Duration::from_millis(15) {
-                            thread::sleep(Duration::from_millis(15) - dwell);
+            DecodedInput::Touch { slot, x, y } => {
+                if let Ok(mut state) = TOUCH_STATE.lock() {
+                    if state.ignore_slot == Some(slot) {
+                        return;
+                    }
+                    if state.mouse_fallback {
+                        if slot == state.mouse_slot {
+                            if let Ok(mut en) = super::ENIGO.lock() {
+                                en.mouse_move_to(x, y);
+                            }
+                        }
+                        return;
+                    }
+                    if !state.contacts[slot].active {
+                        state.refresh_vscreen();
+                        let active_before = state.active_count();
+                        ensure_heartbeat(&mut state);
+                        state.contacts[slot].x = x;
+                        state.contacts[slot].y = y;
+                        if inject_frame(
+                            &mut state,
+                            Some((
+                                slot,
+                                POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                            )),
+                            active_before == 0,
+                        ) {
+                            let now = Instant::now();
+                            state.contacts[slot] = ContactSlot {
+                                active: true,
+                                x,
+                                y,
+                                down_x: x,
+                                down_y: y,
+                                down_at: None,
+                                moved_past_slop: true,
+                                is_shell_icon: false,
+                            };
+                            state.last_inject_at = Some(now);
+                        }
+                        return;
+                    }
+
+                    // Small slop ONLY on Desktop/Explorer/Coodesker icons; ZERO slop everywhere else!
+                    if !state.contacts[slot].moved_past_slop {
+                        if (x - state.contacts[slot].down_x).abs() <= SHELL_HOLD_SLOP_PX
+                            && (y - state.contacts[slot].down_y).abs() <= SHELL_HOLD_SLOP_PX
+                        {
+                            return;
+                        }
+                        state.contacts[slot].moved_past_slop = true;
+                    }
+
+                    state.contacts[slot].x = x;
+                    state.contacts[slot].y = y;
+                    if inject_frame(
+                        &mut state,
+                        Some((
+                            slot,
+                            POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
+                        )),
+                        false,
+                    ) {
+                        state.last_inject_at = Some(Instant::now());
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn touch_up(encoded_x: i32, encoded_y: i32) {
+        mark_remote_touch();
+        match decode_input(encoded_x, encoded_y) {
+            DecodedInput::Pen { x, y, eraser, .. } => {
+                if let Ok(mut state) = TOUCH_STATE.lock() {
+                    if state.pen.mouse_fallback {
+                        if let Ok(mut en) = super::ENIGO.lock() {
+                            en.mouse_move_to(x, y);
+                            en.mouse_up(super::MouseButton::Left);
+                        }
+                        state.pen.mouse_fallback = false;
+                        return;
+                    }
+                    if state.pen.active {
+                        let _ = inject_pen(&mut state, x, y, POINTER_FLAG_UP, 0, eraser, false);
+                        state.pen = EMPTY_PEN;
+                        if state.active_count() == 0 {
+                            state.last_inject_at = None;
+                        } else {
+                            state.last_inject_at = Some(Instant::now());
                         }
                     }
                 }
-                state.contacts[slot].x = ux;
-                state.contacts[slot].y = uy;
-                let _ = inject_frame(&mut state, Some((slot, POINTER_FLAG_UP)), false);
-                let is_quick_tap = active_count == 1
-                    && (x - c.down_x).abs() <= 24
-                    && (y - c.down_y).abs() <= 24
-                    && c.down_at
-                        .map(|d| d.elapsed() <= Duration::from_millis(450))
-                        .unwrap_or(false);
-                trace_log(&format!(
-                    "UP touch slot={} active_count={} ({},{}) quick_tap={}",
-                    slot, active_count, ux, uy, is_quick_tap
-                ));
-                if is_quick_tap {
-                    state.last_tap = Some((ux, uy, Instant::now()));
-                }
-                state.contacts[slot] = EMPTY_SLOT;
-                if state.active_count() == 0 {
-                    state.last_inject_at = None;
-                } else {
-                    state.last_inject_at = Some(Instant::now());
+            }
+            DecodedInput::Touch { slot, x, y } => {
+                if let Ok(mut state) = TOUCH_STATE.lock() {
+                    if state.ignore_slot == Some(slot) {
+                        state.ignore_slot = None;
+                        return;
+                    }
+                    if state.mouse_fallback {
+                        if slot == state.mouse_slot {
+                            if let Ok(mut en) = super::ENIGO.lock() {
+                                en.mouse_move_to(x, y);
+                                en.mouse_up(super::MouseButton::Left);
+                            }
+                            state.mouse_fallback = false;
+                        }
+                        return;
+                    }
+                    if state.contacts[slot].active {
+                        let active_count = state.active_count();
+                        let c = state.contacts[slot];
+                        let (ux, uy) = if c.is_shell_icon && !c.moved_past_slop {
+                            (c.down_x, c.down_y)
+                        } else {
+                            (x, y)
+                        };
+                        state.contacts[slot].x = ux;
+                        state.contacts[slot].y = uy;
+                        let _ = inject_frame(&mut state, Some((slot, POINTER_FLAG_UP)), false);
+                        if c.is_shell_icon
+                            && active_count == 1
+                            && (x - c.down_x).abs() <= 20
+                            && (y - c.down_y).abs() <= 20
+                            && c.down_at
+                                .map(|d| d.elapsed() <= Duration::from_millis(450))
+                                .unwrap_or(false)
+                        {
+                            state.last_tap = Some((ux, uy, Instant::now()));
+                        }
+                        state.contacts[slot] = EMPTY_SLOT;
+                        if state.active_count() == 0 && !state.pen.active {
+                            state.last_inject_at = None;
+                        } else {
+                            state.last_inject_at = Some(Instant::now());
+                        }
+                    }
                 }
             }
         }
