@@ -2035,7 +2035,9 @@ class InputModel {
       final nowUs = DateTime.now().microsecondsSinceEpoch;
       final dtUs = _lastWheelTsUs == 0 ? 0 : nowUs - _lastWheelTsUs;
       _lastWheelTsUs = nowUs;
-      int accel = 1;
+      int accel = isIOS
+          ? IosPointerLock.instance.scrollSpeed.value.round().clamp(1, 6)
+          : 1;
       if (!isSmooth &&
           dtUs > 0 &&
           dtUs <= _wheelAccelMediumThresholdUs &&

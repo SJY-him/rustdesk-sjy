@@ -891,12 +891,77 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     ];
   }
 
+  void _showIosMouseSpeedDialog() {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('鼠标与滚轮速度'),
+        content: Obx(() {
+          final move = IosPointerLock.instance.mouseSpeed.value;
+          final scroll = IosPointerLock.instance.scrollSpeed.value;
+          return Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('移动速度'),
+                  Text('${move.toStringAsFixed(1)}x'),
+                ],
+              ),
+              Slider(
+                value: move,
+                min: 0.5,
+                max: 5.0,
+                divisions: 45,
+                onChanged: IosPointerLock.instance.setMouseSpeed,
+              ),
+              const SizedBox(height: 8),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('滚轮速度'),
+                  Text('${scroll.toStringAsFixed(1)}x'),
+                ],
+              ),
+              Slider(
+                value: scroll,
+                min: 0.5,
+                max: 6.0,
+                divisions: 55,
+                onChanged: IosPointerLock.instance.setScrollSpeed,
+              ),
+            ],
+          );
+        }),
+        actions: [
+          TextButton(
+            onPressed: IosPointerLock.instance.resetSpeeds,
+            child: const Text('重置'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('完成'),
+          ),
+        ],
+      ),
+    );
+  }
+
   void showActions(String id) async {
     final size = MediaQuery.of(context).size;
     final x = 120.0;
     final y = size.height;
     final mobileActionMenus = _getMobileActionMenus();
-    final menus = toolbarControls(context, id, gFFI);
+    final menus = [
+      if (isIOS)
+        TTextMenu(
+          child: const Text('鼠标与滚轮速度'),
+          trailingIcon: const Icon(Icons.tune, size: 18),
+          onPressed: _showIosMouseSpeedDialog,
+        ),
+      ...toolbarControls(context, id, gFFI),
+    ];
 
     final List<PopupMenuEntry<int>> more = [
       ...mobileActionMenus
