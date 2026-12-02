@@ -3627,8 +3627,13 @@ fn try_handle_ctrl_shift_esc(evt: &KeyEvent) -> bool {
 
     if ctrl_down && shift_down && !alt_down && !meta_down {
         std::thread::spawn(|| {
+            // Launch via the logged-in user's shell (explorer.exe) in the active user session
+            // so Task Manager runs under the user's own account & theme (not SYSTEM).
+            let explorer = r"C:\Windows\explorer.exe";
             let taskmgr = r"C:\Windows\System32\Taskmgr.exe";
-            if crate::platform::windows::run_exe_direct(taskmgr, vec![], true).is_err() {
+            if crate::platform::windows::run_exe_in_cur_session(explorer, vec![taskmgr], false)
+                .is_err()
+            {
                 let _ = crate::platform::windows::run_exe_in_cur_session(taskmgr, vec![], true);
             }
         });

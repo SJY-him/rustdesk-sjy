@@ -203,7 +203,11 @@ pub extern "system" fn privacy_mode_hook_keyboard(
     let w_param2 = w_param as UINT;
 
     unsafe {
-        if (*ks).dwExtraInfo != enigo::ENIGO_INPUT_EXTRA_VALUE {
+        // Allow remote-injected keys (ENIGO_INPUT_EXTRA_VALUE) and Windows software-injected
+        // keys (LLKHF_INJECTED, e.g. Win+V / Win+. Clipboard History & Emoji pasting via
+        // TextInputHost.exe), while still blocking all physical local keyboard input.
+        let is_injected = ((*ks).flags & LLKHF_INJECTED) != 0;
+        if (*ks).dwExtraInfo != enigo::ENIGO_INPUT_EXTRA_VALUE && !is_injected {
             // Disable alt key. Alt + Tab will switch windows.
             if (*ks).flags & LLKHF_ALTDOWN == LLKHF_ALTDOWN {
                 return 1;
