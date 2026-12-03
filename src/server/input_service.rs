@@ -336,7 +336,7 @@ pub fn new_cursor() -> ServiceTmpl<MouseCursorSub> {
 
 pub fn new_pos() -> GenericService {
     let svc = EmptyExtraFieldService::new(NAME_POS.to_owned(), false);
-    GenericService::repeat::<StatePos, _, _>(&svc.clone(), 33, run_pos);
+    GenericService::repeat::<StatePos, _, _>(&svc.clone(), 16, run_pos);
     svc.sp
 }
 
@@ -370,7 +370,7 @@ fn run_pos(sp: EmptyExtraFieldService, state: &mut StatePos) -> ResultType<()> {
         let exclude = {
             let now = get_time();
             let lock = LATEST_PEER_INPUT_CURSOR.lock().unwrap();
-            if now - lock.time < 300 {
+            if now - lock.time < 300 && !is_relative_mouse_active(lock.conn) {
                 lock.conn
             } else {
                 0
@@ -666,7 +666,7 @@ pub fn try_start_record_cursor_pos() -> Option<thread::JoinHandle<()>> {
 
     RECORD_CURSOR_POS_RUNNING.store(true, Ordering::SeqCst);
     let handle = thread::spawn(|| {
-        let interval = time::Duration::from_millis(33);
+        let interval = time::Duration::from_millis(16);
         loop {
             if !RECORD_CURSOR_POS_RUNNING.load(Ordering::SeqCst) {
                 break;
@@ -2467,7 +2467,10 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
             note_pointer_moved_without_absolute_sample();
             en.mouse_move_relative(dx, dy);
             // Get actual cursor position after relative movement for tracking
+            // and immediately refresh LATEST_SYS_CURSOR_POS so run_pos reflects
+            // real Windows cursor position (including ClipCursor / SetCursorPos).
             if let Some((x, y)) = crate::get_cursor_pos() {
+                update_last_cursor_pos(x, y);
                 *LATEST_PEER_INPUT_CURSOR.lock().unwrap() = Input {
                     conn,
                     time: get_time(),

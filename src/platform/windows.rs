@@ -203,6 +203,8 @@ pub fn clip_cursor(rect: Option<(i32, i32, i32, i32)>) -> bool {
 
 pub fn reset_input_cache() {}
 
+const HIDDEN_CURSOR_ID: u64 = u64::MAX;
+
 pub fn get_cursor() -> ResultType<Option<u64>> {
     unsafe {
         #[allow(invalid_value)]
@@ -211,8 +213,8 @@ pub fn get_cursor() -> ResultType<Option<u64>> {
         if crate::portable_service::client::get_cursor_info(&mut ci) == FALSE {
             return Err(io::Error::last_os_error().into());
         }
-        if ci.flags & CURSOR_SHOWING == 0 {
-            Ok(None)
+        if ci.flags & CURSOR_SHOWING == 0 || ci.hCursor.is_null() {
+            Ok(Some(HIDDEN_CURSOR_ID))
         } else {
             Ok(Some(ci.hCursor as _))
         }
@@ -259,6 +261,17 @@ impl Drop for IconInfo {
 // https://github.com/TurboVNC/tightvnc/blob/a235bae328c12fd1c3aed6f3f034a37a6ffbbd22/vnc_winsrc/winvnc/vncEncoder.cpp
 // https://github.com/TigerVNC/tigervnc/blob/master/win/rfb_win32/DeviceFrameBuffer.cxx
 pub fn get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
+    if hcursor == HIDDEN_CURSOR_ID {
+        return Ok(CursorData {
+            id: HIDDEN_CURSOR_ID,
+            colors: vec![0u8, 0, 0, 0].into(),
+            hotx: 0,
+            hoty: 0,
+            width: 1,
+            height: 1,
+            ..Default::default()
+        });
+    }
     unsafe {
         let mut ii = IconInfo::new(hcursor as _)?;
         let bm_mask = get_bitmap(ii.0.hbmMask)?;

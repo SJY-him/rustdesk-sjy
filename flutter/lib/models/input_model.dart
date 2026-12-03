@@ -1526,6 +1526,37 @@ class InputModel {
         msg: json.encode(modify({'x': '$x2', 'y': '$y2'})));
   }
 
+  int _lastLockedRelativeMoveMs = 0;
+
+  bool get isRecentLockedRelativeMouseMove {
+    final dt = DateTime.now().millisecondsSinceEpoch - _lastLockedRelativeMoveMs;
+    return dt >= 0 && dt < 450;
+  }
+
+  /// Send native relative mouse movement from locked hardware mouse (iPadOS GCMouse).
+  /// Works seamlessly for both desktop usage (server streams back real cursor pos)
+  /// and 3D/FPS games that lock/clip the cursor to screen center.
+  Future<void> sendLockedRelativeMouseMove(double dx, double dy) async {
+    if (!keyboardPerm) return;
+    if (isViewCamera) return;
+    if (!isRelativeMouseModeSupported) return;
+    _mobileDeltaRemainderX += dx;
+    _mobileDeltaRemainderY += dy;
+    final x = _mobileDeltaRemainderX.truncate();
+    final y = _mobileDeltaRemainderY.truncate();
+    _mobileDeltaRemainderX -= x;
+    _mobileDeltaRemainderY -= y;
+    if (x == 0 && y == 0) return;
+    _lastLockedRelativeMoveMs = DateTime.now().millisecondsSinceEpoch;
+    await bind.sessionSendMouse(
+        sessionId: sessionId,
+        msg: json.encode(modify({
+          'type': 'move_relative',
+          'x': '$x',
+          'y': '$y',
+        })));
+  }
+
   /// Send relative mouse movement for mobile clients (virtual joystick).
   /// This method is for touch-based controls that want to send delta values.
   /// Uses the 'move_relative' type which bypasses absolute position tracking.

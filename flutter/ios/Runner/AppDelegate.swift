@@ -135,6 +135,10 @@ final class IosPointerLockManager {
   private var repeatDelayWorkItem: DispatchWorkItem? = nil
   private var repeatTimer: Timer? = nil
   private var observers: [NSObjectProtocol] = []
+  private let deltaLock = NSLock()
+  private var pendingDeltaX: Double = 0
+  private var pendingDeltaY: Double = 0
+  private var deltaDispatchScheduled: Bool = false
 
   init(viewController: RustDeskFlutterViewController) {
     self.viewController = viewController
@@ -376,6 +380,46 @@ final class IosPointerLockManager {
     }
   }
 
+  private func enqueueMouseDelta(dx: Double, dy: Double) {
+    var shouldDispatch = false
+    deltaLock.lock()
+    pendingDeltaX += dx
+    pendingDeltaY += dy
+    if !deltaDispatchScheduled {
+      deltaDispatchScheduled = true
+      shouldDispatch = true
+    }
+    deltaLock.unlock()
+    if shouldDispatch {
+      DispatchQueue.main.async { [weak self] in
+        self?.flushPendingMouseDelta()
+      }
+    }
+  }
+
+  private func flushPendingMouseDelta() {
+    deltaLock.lock()
+    let dx = pendingDeltaX
+    let dy = pendingDeltaY
+    pendingDeltaX = 0
+    pendingDeltaY = 0
+    deltaDispatchScheduled = false
+    deltaLock.unlock()
+    guard isLocked, (dx != 0 || dy != 0) else { return }
+    channel.invokeMethod("onMouseDelta", arguments: [
+      "dx": dx,
+      "dy": dy,
+    ])
+  }
+
+  private func clearPendingMouseDelta() {
+    deltaLock.lock()
+    pendingDeltaX = 0
+    pendingDeltaY = 0
+    deltaDispatchScheduled = false
+    deltaLock.unlock()
+  }
+
   private func attachAllMice() {
     var mice = GCMouse.mice()
     if let current = GCMouse.current, !mice.contains(where: { $0 === current }) {
@@ -386,16 +430,12 @@ final class IosPointerLockManager {
       input.mouseMovedHandler = { [weak self] _, deltaX, deltaY in
         guard let self = self, self.isLocked else { return }
         if deltaX == 0 && deltaY == 0 { return }
-        DispatchQueue.main.async {
-          self.channel.invokeMethod("onMouseDelta", arguments: [
-            "dx": Double(deltaX),
-            "dy": Double(-deltaY),
-          ])
-        }
+        self.enqueueMouseDelta(dx: Double(deltaX), dy: Double(-deltaY))
       }
       input.leftButton.pressedChangedHandler = { [weak self] _, _, pressed in
         guard let self = self, self.isLocked else { return }
         DispatchQueue.main.async {
+          self.flushPendingMouseDelta()
           self.channel.invokeMethod("onMouseButton", arguments: [
             "button": "left",
             "pressed": pressed,
@@ -405,6 +445,7 @@ final class IosPointerLockManager {
       input.rightButton?.pressedChangedHandler = { [weak self] _, _, pressed in
         guard let self = self, self.isLocked else { return }
         DispatchQueue.main.async {
+          self.flushPendingMouseDelta()
           self.channel.invokeMethod("onMouseButton", arguments: [
             "button": "right",
             "pressed": pressed,
@@ -414,6 +455,7 @@ final class IosPointerLockManager {
       input.middleButton?.pressedChangedHandler = { [weak self] _, _, pressed in
         guard let self = self, self.isLocked else { return }
         DispatchQueue.main.async {
+          self.flushPendingMouseDelta()
           self.channel.invokeMethod("onMouseButton", arguments: [
             "button": "wheel",
             "pressed": pressed,
@@ -425,6 +467,7 @@ final class IosPointerLockManager {
           aux[0].pressedChangedHandler = { [weak self] _, _, pressed in
             guard let self = self, self.isLocked else { return }
             DispatchQueue.main.async {
+              self.flushPendingMouseDelta()
               self.channel.invokeMethod("onMouseButton", arguments: [
                 "button": "back",
                 "pressed": pressed,
@@ -436,6 +479,7 @@ final class IosPointerLockManager {
           aux[1].pressedChangedHandler = { [weak self] _, _, pressed in
             guard let self = self, self.isLocked else { return }
             DispatchQueue.main.async {
+              self.flushPendingMouseDelta()
               self.channel.invokeMethod("onMouseButton", arguments: [
                 "button": "forward",
                 "pressed": pressed,
@@ -448,6 +492,7 @@ final class IosPointerLockManager {
         guard let self = self, self.isLocked else { return }
         if xValue == 0 && yValue == 0 { return }
         DispatchQueue.main.async {
+          self.flushPendingMouseDelta()
           self.channel.invokeMethod("onMouseScroll", arguments: [
             "dx": Double(xValue),
             "dy": Double(yValue),
@@ -458,6 +503,7 @@ final class IosPointerLockManager {
   }
 
   private func detachAllMice() {
+    clearPendingMouseDelta()
     var mice = GCMouse.mice()
     if let current = GCMouse.current, !mice.contains(where: { $0 === current }) {
       mice.append(current)

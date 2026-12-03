@@ -184,9 +184,8 @@ class IosPointerLock {
         if (isUsingTouch.value) {
           isUsingTouch.value = false;
         }
-        if (ffi.inputModel.relativeMouseMode.value &&
-            ffi.inputModel.isRelativeMouseModeSupported) {
-          unawaited(ffi.inputModel.sendMobileRelativeMouseMove(dx, dy));
+        if (ffi.inputModel.isRelativeMouseModeSupported) {
+          unawaited(ffi.inputModel.sendLockedRelativeMouseMove(dx, dy));
         } else {
           unawaited(ffi.cursorModel.moveByLockedDelta(dx, dy));
         }
