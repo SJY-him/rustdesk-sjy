@@ -396,6 +396,8 @@ pub struct Connection {
     network_delay: u32,
     lock_after_session_end: bool,
     show_remote_cursor: bool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    relative_pos_subed: bool,
     // by peer
     ip: String,
     // by peer
@@ -613,6 +615,8 @@ impl Connection {
             network_delay: 0,
             lock_after_session_end: false,
             show_remote_cursor: false,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            relative_pos_subed: false,
             follow_remote_cursor: false,
             follow_remote_window: false,
             multi_ui_session: false,
@@ -3275,6 +3279,17 @@ impl Connection {
                     }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if self.peer_keyboard_enabled() {
+                        if (me.mask & crate::input::MOUSE_TYPE_MASK)
+                            == crate::input::MOUSE_TYPE_MOVE_RELATIVE
+                            && !self.relative_pos_subed
+                        {
+                            self.relative_pos_subed = true;
+                            if let Some(s) = self.server.upgrade() {
+                                s.write()
+                                    .unwrap()
+                                    .subscribe(NAME_POS, self.inner.clone(), true);
+                            }
+                        }
                         if is_left_up(&me) {
                             CLICK_TIME.store(get_time(), Ordering::SeqCst);
                         } else {
@@ -5045,7 +5060,7 @@ impl Connection {
                     s.write().unwrap().subscribe(
                         NAME_POS,
                         self.inner.clone(),
-                        self.show_remote_cursor,
+                        self.show_remote_cursor || self.relative_pos_subed,
                     );
                 }
             }

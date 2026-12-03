@@ -335,7 +335,7 @@ pub fn new_cursor() -> ServiceTmpl<MouseCursorSub> {
 }
 
 pub fn new_pos() -> GenericService {
-    let svc = EmptyExtraFieldService::new(NAME_POS.to_owned(), false);
+    let svc = EmptyExtraFieldService::new(NAME_POS.to_owned(), true);
     GenericService::repeat::<StatePos, _, _>(&svc.clone(), 16, run_pos);
     svc.sp
 }
@@ -673,6 +673,8 @@ pub fn try_start_record_cursor_pos() -> Option<thread::JoinHandle<()>> {
             }
 
             let now = time::Instant::now();
+            #[cfg(windows)]
+            crate::platform::windows::try_change_desktop();
             if let Some((x, y)) = crate::get_cursor_pos() {
                 update_last_cursor_pos(x, y);
             }
