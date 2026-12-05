@@ -146,6 +146,7 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
           }
 
           return Stack(
+            fit: StackFit.expand,
             clipBehavior: Clip.none,
             children: [
               if (isEditing)

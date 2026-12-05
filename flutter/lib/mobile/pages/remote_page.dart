@@ -144,6 +144,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _physicalFocusNode.requestFocus();
     HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
     gFFI.inputModel.listenToMouse(true);
+    GameKeymapStore.instance.ensureLoaded();
     if (isIOS) {
       unawaited(IosPointerLock.instance.attachSession(gFFI).then((_) {
         if (mounted) {
@@ -610,6 +611,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                 });
                               }
                               return Stack(
+                                fit: StackFit.expand,
                                 children: [
                                   Container(
                                     color: MyTheme.canvasColor,
@@ -738,7 +740,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                 ),
                               Obx(() {
                                 final store = GameKeymapStore.instance;
-                                store.ensureLoaded();
                                 final active = store.enabled.value;
                                 return GestureDetector(
                                   onLongPress: () => store.setEnabled(!active),
