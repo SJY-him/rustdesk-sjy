@@ -25,6 +25,9 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
   late final GameKeymapInputDispatcher _dispatcher;
   final List<Worker> _workers = [];
   String? _selectedControlId;
+  bool _keyPickerOpen = false;
+  List<String> _keyPickerInitial = const ['space'];
+  ValueChanged<List<String>>? _keyPickerOnConfirm;
 
   @override
   void initState() {
@@ -37,13 +40,21 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
       ever(_store.editing, (bool isEditing) {
         _dispatcher.releaseAll();
         if (!isEditing && mounted) {
-          setState(() => _selectedControlId = null);
+          setState(() {
+            _selectedControlId = null;
+            _keyPickerOpen = false;
+            _keyPickerOnConfirm = null;
+          });
         }
       }),
       ever(_store.activeSchemeId, (_) {
         _dispatcher.releaseAll();
         if (mounted) {
-          setState(() => _selectedControlId = null);
+          setState(() {
+            _selectedControlId = null;
+            _keyPickerOpen = false;
+            _keyPickerOnConfirm = null;
+          });
         }
       }),
     ]);
@@ -67,10 +78,29 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
     }
   }
 
+  void _openInlineKeyPicker({
+    required List<String> initialBindings,
+    required ValueChanged<List<String>> onConfirm,
+  }) {
+    setState(() {
+      _keyPickerInitial = List<String>.from(initialBindings);
+      _keyPickerOnConfirm = onConfirm;
+      _keyPickerOpen = true;
+    });
+  }
+
+  void _closeInlineKeyPicker() {
+    setState(() {
+      _keyPickerOpen = false;
+      _keyPickerOnConfirm = null;
+    });
+  }
+
   Future<void> _promptEditLabel(GameKeymapControl ctrl) async {
     final tc = TextEditingController(text: ctrl.label);
     final ok = await showDialog<bool>(
       context: context,
+      useRootNavigator: true,
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1E1E20),
         title: const Text('按钮文字',
@@ -189,13 +219,43 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
                 ),
 
               // Layer 4: Edit mode bottom inspector for selected control
-              if (isEditing && selectedControl != null)
+              if (isEditing && selectedControl != null && !_keyPickerOpen)
                 Positioned(
                   bottom: 64,
                   left: 12,
                   right: 12,
                   child: Center(
                     child: _buildInspectorBar(selectedControl),
+                  ),
+                ),
+
+              // Layer 5: Inline key picker panel (no modal route push, never auto-dismisses)
+              if (isEditing && _keyPickerOpen)
+                Positioned.fill(
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () {},
+                        child: Container(color: const Color(0x66000000)),
+                      ),
+                      Center(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 56, 16, 64),
+                          child: GameKeyPickerPanel(
+                            key: ValueKey('picker_${_keyPickerInitial.join('_')}'),
+                            initialBindings: _keyPickerInitial,
+                            onCancel: _closeInlineKeyPicker,
+                            onConfirm: (picked) {
+                              final cb = _keyPickerOnConfirm;
+                              _closeInlineKeyPicker();
+                              cb?.call(picked);
+                            },
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
             ],
@@ -290,85 +350,88 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
       borderRadius: BorderRadius.circular(22),
       child: BackdropFilter(
         filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-          decoration: BoxDecoration(
-            color: const Color(0xCC18181A),
-            borderRadius: BorderRadius.circular(22),
-            border: Border.all(
-              color: Colors.white.withOpacity(0.22),
-              width: 0.75,
+        child: Material(
+          type: MaterialType.transparency,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            decoration: BoxDecoration(
+              color: const Color(0xCC18181A),
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(
+                color: Colors.white.withOpacity(0.22),
+                width: 0.75,
+              ),
             ),
-          ),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _barAction(
-                  icon: Icons.layers_outlined,
-                  label: scheme.name,
-                  onTap: () => showGameKeymapManagerSheet(context),
-                ),
-                _barDivider(),
-                _barAction(
-                  icon: Icons.add_circle_outline,
-                  label: '按键',
-                  onTap: () async {
-                    final picked = await showGameKeyPickerSheet(
-                      context,
-                      initialBindings: const ['space'],
-                    );
-                    if (picked != null && picked.isNotEmpty) {
-                      final added = _store.addControl(
-                        KeymapControlType.keyButton,
-                        bindings: picked,
-                        label: GameKeyCatalog.formatBindings(picked),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _barAction(
+                    icon: Icons.layers_outlined,
+                    label: scheme.name,
+                    onTap: () => showGameKeymapManagerSheet(context),
+                  ),
+                  _barDivider(),
+                  _barAction(
+                    icon: Icons.add_circle_outline,
+                    label: '按键',
+                    onTap: () {
+                      _openInlineKeyPicker(
+                        initialBindings: const ['space'],
+                        onConfirm: (picked) {
+                          if (picked.isEmpty) return;
+                          final added = _store.addControl(
+                            KeymapControlType.keyButton,
+                            bindings: picked,
+                            label: GameKeyCatalog.formatBindings(picked),
+                          );
+                          setState(() => _selectedControlId = added.id);
+                        },
                       );
+                    },
+                  ),
+                  _barAction(
+                    icon: Icons.control_camera,
+                    label: '摇杆',
+                    onTap: () {
+                      final added =
+                          _store.addControl(KeymapControlType.joystick);
                       setState(() => _selectedControlId = added.id);
-                    }
-                  },
-                ),
-                _barAction(
-                  icon: Icons.control_camera,
-                  label: '摇杆',
-                  onTap: () {
-                    final added =
-                        _store.addControl(KeymapControlType.joystick);
-                    setState(() => _selectedControlId = added.id);
-                  },
-                ),
-                _barAction(
-                  icon: Icons.crop_free,
-                  label: '视角区',
-                  onTap: () {
-                    final added =
-                        _store.addControl(KeymapControlType.cameraPad);
-                    setState(() => _selectedControlId = added.id);
-                  },
-                ),
-                _barDivider(),
-                InkWell(
-                  borderRadius: BorderRadius.circular(14),
-                  onTap: () => _store.setEditing(false),
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: Colors.white,
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: const Text(
-                      '完成',
-                      style: TextStyle(
-                        color: Colors.black,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
+                    },
+                  ),
+                  _barAction(
+                    icon: Icons.crop_free,
+                    label: '视角区',
+                    onTap: () {
+                      final added =
+                          _store.addControl(KeymapControlType.cameraPad);
+                      setState(() => _selectedControlId = added.id);
+                    },
+                  ),
+                  _barDivider(),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () => _store.setEditing(false),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 14, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: const Text(
+                        '完成',
+                        style: TextStyle(
+                          color: Colors.black,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -381,129 +444,148 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
       borderRadius: BorderRadius.circular(16),
       child: BackdropFilter(
         filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-        child: Container(
-          constraints: const BoxConstraints(maxWidth: 560),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            color: const Color(0xD818181A),
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(
-              color: Colors.white.withOpacity(0.22),
-              width: 0.75,
+        child: Material(
+          type: MaterialType.transparency,
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 560),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: const Color(0xD818181A),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(
+                color: Colors.white.withOpacity(0.22),
+                width: 0.75,
+              ),
             ),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  if (ctrl.type == KeymapControlType.keyButton) ...[
-                    _pillChip(
-                      label: '键位: ${GameKeyCatalog.formatBindings(ctrl.bindings)}',
-                      active: false,
-                      onTap: () async {
-                        final picked = await showGameKeyPickerSheet(
-                          context,
-                          initialBindings: ctrl.bindings,
-                        );
-                        if (picked != null && picked.isNotEmpty) {
-                          final prevAuto =
-                              GameKeyCatalog.formatBindings(ctrl.bindings);
-                          final nextLabel = ctrl.label == prevAuto
-                              ? GameKeyCatalog.formatBindings(picked)
-                              : ctrl.label;
-                          _store.updateControl(ctrl.copyWith(
-                            bindings: picked,
-                            label: nextLabel,
-                          ));
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (ctrl.type == KeymapControlType.keyButton) ...[
+                              _pillChip(
+                                label:
+                                    '键位: ${GameKeyCatalog.formatBindings(ctrl.bindings)}',
+                                active: false,
+                                onTap: () {
+                                  _openInlineKeyPicker(
+                                    initialBindings: ctrl.bindings,
+                                    onConfirm: (picked) {
+                                      if (picked.isEmpty) return;
+                                      final prevAuto =
+                                          GameKeyCatalog.formatBindings(
+                                              ctrl.bindings);
+                                      final nextLabel = ctrl.label == prevAuto
+                                          ? GameKeyCatalog.formatBindings(
+                                              picked)
+                                          : ctrl.label;
+                                      _store.updateControl(ctrl.copyWith(
+                                        bindings: picked,
+                                        label: nextLabel,
+                                      ));
+                                    },
+                                  );
+                                },
+                              ),
+                              const SizedBox(width: 6),
+                              _pillChip(
+                                label: '文字: ${ctrl.label}',
+                                active: false,
+                                onTap: () => _promptEditLabel(ctrl),
+                              ),
+                              const SizedBox(width: 6),
+                              _pillChip(
+                                label: '边按边瞄',
+                                active: ctrl.holdToAim,
+                                onTap: () => _store.updateControl(
+                                    ctrl.copyWith(holdToAim: !ctrl.holdToAim)),
+                              ),
+                              const SizedBox(width: 6),
+                              _pillChip(
+                                label: '锁定',
+                                active: ctrl.toggleMode,
+                                onTap: () => _store.updateControl(ctrl.copyWith(
+                                    toggleMode: !ctrl.toggleMode)),
+                              ),
+                            ] else if (ctrl.type ==
+                                KeymapControlType.joystick) ...[
+                              const Text('WASD 摇杆',
+                                  style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600)),
+                              const SizedBox(width: 10),
+                              _pillChip(
+                                label: '满推冲刺',
+                                active: ctrl.autoSprint,
+                                onTap: () => _store.updateControl(ctrl.copyWith(
+                                    autoSprint: !ctrl.autoSprint)),
+                              ),
+                            ] else ...[
+                              const Text('视角滑屏区',
+                                  style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600)),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.copy_outlined,
+                          color: Colors.white70, size: 17),
+                      onPressed: () {
+                        final dup = _store.duplicateControl(ctrl.id);
+                        if (dup != null) {
+                          setState(() => _selectedControlId = dup.id);
                         }
                       },
                     ),
-                    const SizedBox(width: 6),
-                    _pillChip(
-                      label: '文字: ${ctrl.label}',
-                      active: false,
-                      onTap: () => _promptEditLabel(ctrl),
+                    IconButton(
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.delete_outline,
+                          color: Colors.white70, size: 18),
+                      onPressed: () {
+                        _store.removeControl(ctrl.id);
+                        setState(() => _selectedControlId = null);
+                      },
                     ),
-                    const SizedBox(width: 6),
-                    _pillChip(
-                      label: '边按边瞄',
-                      active: ctrl.holdToAim,
-                      onTap: () => _store.updateControl(
-                          ctrl.copyWith(holdToAim: !ctrl.holdToAim)),
-                    ),
-                    const SizedBox(width: 6),
-                    _pillChip(
-                      label: '锁定',
-                      active: ctrl.toggleMode,
-                      onTap: () => _store.updateControl(
-                          ctrl.copyWith(toggleMode: !ctrl.toggleMode)),
-                    ),
-                  ] else if (ctrl.type == KeymapControlType.joystick) ...[
-                    const Text('WASD 摇杆',
-                        style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600)),
-                    const SizedBox(width: 10),
-                    _pillChip(
-                      label: '满推冲刺',
-                      active: ctrl.autoSprint,
-                      onTap: () => _store.updateControl(
-                          ctrl.copyWith(autoSprint: !ctrl.autoSprint)),
-                    ),
-                  ] else ...[
-                    const Text('视角滑屏区',
-                        style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600)),
                   ],
-                  const Spacer(),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    icon: const Icon(Icons.copy_outlined,
-                        color: Colors.white70, size: 17),
-                    onPressed: () {
-                      final dup = _store.duplicateControl(ctrl.id);
-                      if (dup != null) {
-                        setState(() => _selectedControlId = dup.id);
-                      }
-                    },
-                  ),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    icon: const Icon(Icons.delete_outline,
-                        color: Colors.white70, size: 18),
-                    onPressed: () {
-                      _store.removeControl(ctrl.id);
-                      setState(() => _selectedControlId = null);
-                    },
-                  ),
-                ],
-              ),
-              const SizedBox(height: 2),
-              if (ctrl.type != KeymapControlType.cameraPad)
-                _inspectorSlider(
-                  label: '大小',
-                  value: ctrl.size,
-                  min: ctrl.type == KeymapControlType.joystick ? 96 : 38,
-                  max: ctrl.type == KeymapControlType.joystick ? 220 : 110,
-                  display: '${ctrl.size.round()}',
-                  onChanged: (v) => _store.updateControl(ctrl.copyWith(size: v)),
                 ),
-              if (ctrl.type == KeymapControlType.cameraPad ||
-                  (ctrl.type == KeymapControlType.keyButton && ctrl.holdToAim))
-                _inspectorSlider(
-                  label: '灵敏度',
-                  value: ctrl.sensitivity,
-                  min: 0.3,
-                  max: 4.5,
-                  display: '${ctrl.sensitivity.toStringAsFixed(1)}x',
-                  onChanged: (v) =>
-                      _store.updateControl(ctrl.copyWith(sensitivity: v)),
-                ),
-            ],
+                const SizedBox(height: 2),
+                if (ctrl.type != KeymapControlType.cameraPad)
+                  _inspectorSlider(
+                    label: '大小',
+                    value: ctrl.size,
+                    min: ctrl.type == KeymapControlType.joystick ? 96 : 38,
+                    max: ctrl.type == KeymapControlType.joystick ? 220 : 110,
+                    display: '${ctrl.size.round()}',
+                    onChanged: (v) =>
+                        _store.updateControl(ctrl.copyWith(size: v)),
+                  ),
+                if (ctrl.type == KeymapControlType.cameraPad ||
+                    (ctrl.type == KeymapControlType.keyButton &&
+                        ctrl.holdToAim))
+                  _inspectorSlider(
+                    label: '灵敏度',
+                    value: ctrl.sensitivity,
+                    min: 0.3,
+                    max: 4.5,
+                    display: '${ctrl.sensitivity.toStringAsFixed(1)}x',
+                    onChanged: (v) =>
+                        _store.updateControl(ctrl.copyWith(sensitivity: v)),
+                  ),
+              ],
+            ),
           ),
         ),
       ),

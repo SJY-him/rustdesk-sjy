@@ -5,67 +5,57 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/models/game_keymap_model.dart';
 import 'package:get/get.dart';
 
-/// Opens the minimalist monochrome frosted-glass scheme manager sheet.
+/// Opens the minimalist monochrome frosted-glass scheme manager dialog.
+/// Uses a centered dialog on the root navigator (no swipe-to-dismiss) so it
+/// never conflicts with the bottom toolbar or auto-dismisses on iPadOS.
 Future<void> showGameKeymapManagerSheet(BuildContext context) async {
   final store = GameKeymapStore.instance;
   store.ensureLoaded();
-  await showModalBottomSheet<void>(
+  await showDialog<void>(
     context: context,
-    backgroundColor: Colors.transparent,
-    isScrollControlled: true,
-    builder: (ctx) => const _GameKeymapManagerSheet(),
-  );
-}
-
-/// Opens the key binding picker for a control (supports single key or multi-key combo).
-Future<List<String>?> showGameKeyPickerSheet(
-  BuildContext context, {
-  required List<String> initialBindings,
-  int maxKeys = 3,
-}) async {
-  return showModalBottomSheet<List<String>>(
-    context: context,
-    backgroundColor: Colors.transparent,
-    isScrollControlled: true,
-    builder: (ctx) => _GameKeyPickerSheet(
-      initialBindings: initialBindings,
-      maxKeys: maxKeys,
+    useRootNavigator: true,
+    barrierDismissible: true,
+    barrierColor: const Color(0x66000000),
+    builder: (ctx) => const Dialog(
+      backgroundColor: Colors.transparent,
+      insetPadding: EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      elevation: 0,
+      child: _GameKeymapManagerSheet(),
     ),
   );
 }
 
-class _FrostedSheetFrame extends StatelessWidget {
+class _FrostedCardFrame extends StatelessWidget {
   final Widget child;
   final double maxHeightFactor;
+  final double maxWidth;
 
-  const _FrostedSheetFrame({
+  const _FrostedCardFrame({
     required this.child,
     this.maxHeightFactor = 0.72,
+    this.maxWidth = 520,
   });
 
   @override
   Widget build(BuildContext context) {
     final maxH = MediaQuery.of(context).size.height * maxHeightFactor;
-    return SafeArea(
-      top: false,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(18),
-          child: BackdropFilter(
-            filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-            child: Container(
-              constraints: BoxConstraints(maxHeight: maxH, maxWidth: 520),
-              decoration: BoxDecoration(
-                color: const Color(0xCC161618),
-                borderRadius: BorderRadius.circular(18),
-                border: Border.all(
-                  color: Colors.white.withOpacity(0.18),
-                  width: 0.75,
-                ),
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(18),
+      child: BackdropFilter(
+        filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+        child: Material(
+          type: MaterialType.transparency,
+          child: Container(
+            constraints: BoxConstraints(maxHeight: maxH, maxWidth: maxWidth),
+            decoration: BoxDecoration(
+              color: const Color(0xDC161618),
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(
+                color: Colors.white.withOpacity(0.20),
+                width: 0.75,
               ),
-              child: child,
             ),
+            child: child,
           ),
         ),
       ),
@@ -81,6 +71,7 @@ class _GameKeymapManagerSheet extends StatelessWidget {
     bool useFpsPreset = true;
     final ok = await showDialog<bool>(
       context: context,
+      useRootNavigator: true,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setState) => AlertDialog(
           backgroundColor: const Color(0xFF1E1E20),
@@ -160,6 +151,7 @@ class _GameKeymapManagerSheet extends StatelessWidget {
     final ctrl = TextEditingController(text: scheme.name);
     final ok = await showDialog<bool>(
       context: context,
+      useRootNavigator: true,
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1E1E20),
         title: const Text('重命名',
@@ -199,6 +191,7 @@ class _GameKeymapManagerSheet extends StatelessWidget {
     final ctrl = TextEditingController();
     final ok = await showDialog<bool>(
       context: context,
+      useRootNavigator: true,
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1E1E20),
         title: const Text('导入方案 JSON',
@@ -244,7 +237,8 @@ class _GameKeymapManagerSheet extends StatelessWidget {
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text(imported != null ? '已导入：${imported.name}' : 'JSON 格式无效'),
+            content:
+                Text(imported != null ? '已导入：${imported.name}' : 'JSON 格式无效'),
             duration: const Duration(seconds: 2),
           ),
         );
@@ -256,265 +250,286 @@ class _GameKeymapManagerSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final store = GameKeymapStore.instance;
-    return Center(
-      heightFactor: 1.0,
-      child: _FrostedSheetFrame(
-        child: Obx(() {
-          final isEnabled = store.enabled.value;
-          final active = store.activeScheme;
-          final schemes = store.schemes;
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // Header row: title + master switch + edit layout
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 14, 12, 8),
-                child: Row(
-                  children: [
-                    const Icon(Icons.sports_esports,
-                        color: Colors.white, size: 20),
-                    const SizedBox(width: 8),
-                    const Text(
-                      '按键方案',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                      ),
+    return _FrostedCardFrame(
+      child: Obx(() {
+        final isEnabled = store.enabled.value;
+        final active = store.activeScheme;
+        final schemes = store.schemes;
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            // Header row: title + edit layout + master switch + close
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+              child: Row(
+                children: [
+                  const Icon(Icons.sports_esports,
+                      color: Colors.white, size: 20),
+                  const SizedBox(width: 8),
+                  const Text(
+                    '按键方案',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
                     ),
-                    const Spacer(),
-                    OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.white,
-                        side: BorderSide(color: Colors.white.withOpacity(0.35)),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 6),
-                        minimumSize: Size.zero,
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                      icon: const Icon(Icons.tune, size: 16),
-                      label: const Text('编辑布局', style: TextStyle(fontSize: 12)),
-                      onPressed: () {
-                        Navigator.of(context).pop();
-                        store.setEditing(true);
-                      },
+                  ),
+                  const Spacer(),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      side: BorderSide(color: Colors.white.withOpacity(0.35)),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 6),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     ),
-                    const SizedBox(width: 8),
-                    Switch(
-                      value: isEnabled,
-                      activeColor: Colors.black,
-                      activeTrackColor: Colors.white,
-                      inactiveThumbColor: Colors.white70,
-                      inactiveTrackColor: Colors.white24,
-                      onChanged: store.setEnabled,
-                    ),
-                  ],
-                ),
+                    icon: const Icon(Icons.tune, size: 15),
+                    label: const Text('编辑布局', style: TextStyle(fontSize: 12)),
+                    onPressed: () {
+                      Navigator.of(context, rootNavigator: true).pop();
+                      store.setEditing(true);
+                    },
+                  ),
+                  const SizedBox(width: 6),
+                  Switch(
+                    value: isEnabled,
+                    activeColor: Colors.black,
+                    activeTrackColor: Colors.white,
+                    inactiveThumbColor: Colors.white70,
+                    inactiveTrackColor: Colors.white24,
+                    onChanged: store.setEnabled,
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.close,
+                        color: Colors.white60, size: 19),
+                    onPressed: () =>
+                        Navigator.of(context, rootNavigator: true).pop(),
+                  ),
+                ],
               ),
-              Divider(height: 1, color: Colors.white.withOpacity(0.12)),
+            ),
+            Divider(height: 1, color: Colors.white.withOpacity(0.12)),
 
-              // Opacity slider
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 6, 16, 2),
-                child: Row(
-                  children: [
-                    const Text('透明度',
-                        style: TextStyle(color: Colors.white70, fontSize: 13)),
-                    Expanded(
-                      child: SliderTheme(
-                        data: SliderTheme.of(context).copyWith(
-                          activeTrackColor: Colors.white,
-                          inactiveTrackColor: Colors.white24,
-                          thumbColor: Colors.white,
-                          overlayColor: Colors.white12,
-                          trackHeight: 2.5,
-                        ),
-                        child: Slider(
-                          value: active.opacity,
-                          min: 0.15,
-                          max: 1.0,
-                          divisions: 17,
-                          onChanged: store.setActiveOpacity,
-                        ),
+            // Opacity slider
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 6, 16, 2),
+              child: Row(
+                children: [
+                  const Text('透明度',
+                      style: TextStyle(color: Colors.white70, fontSize: 13)),
+                  Expanded(
+                    child: SliderTheme(
+                      data: SliderTheme.of(context).copyWith(
+                        activeTrackColor: Colors.white,
+                        inactiveTrackColor: Colors.white24,
+                        thumbColor: Colors.white,
+                        overlayColor: Colors.white12,
+                        trackHeight: 2.5,
+                      ),
+                      child: Slider(
+                        value: active.opacity,
+                        min: 0.15,
+                        max: 1.0,
+                        divisions: 17,
+                        onChanged: store.setActiveOpacity,
                       ),
                     ),
-                    SizedBox(
-                      width: 38,
-                      child: Text(
-                        '${(active.opacity * 100).round()}%',
-                        textAlign: TextAlign.right,
-                        style: const TextStyle(
-                            color: Colors.white, fontSize: 12),
-                      ),
+                  ),
+                  SizedBox(
+                    width: 38,
+                    child: Text(
+                      '${(active.opacity * 100).round()}%',
+                      textAlign: TextAlign.right,
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-              Divider(height: 1, color: Colors.white.withOpacity(0.12)),
+            ),
+            Divider(height: 1, color: Colors.white.withOpacity(0.12)),
 
-              // Schemes list
-              Flexible(
-                child: ListView.separated(
-                  shrinkWrap: true,
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  itemCount: schemes.length,
-                  separatorBuilder: (_, __) =>
-                      Divider(height: 1, color: Colors.white.withOpacity(0.08)),
-                  itemBuilder: (ctx, i) {
-                    final s = schemes[i];
-                    final selected = s.id == active.id;
-                    return InkWell(
-                      onTap: () => store.selectScheme(s.id),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 14, vertical: 10),
-                        child: Row(
-                          children: [
-                            Icon(
-                              selected
-                                  ? Icons.radio_button_checked
-                                  : Icons.radio_button_unchecked,
-                              color: selected ? Colors.white : Colors.white38,
-                              size: 18,
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                s.name,
-                                style: TextStyle(
-                                  color:
-                                      selected ? Colors.white : Colors.white70,
-                                  fontSize: 14,
-                                  fontWeight: selected
-                                      ? FontWeight.w600
-                                      : FontWeight.normal,
-                                ),
-                                overflow: TextOverflow.ellipsis,
+            // Schemes list
+            Flexible(
+              child: ListView.separated(
+                shrinkWrap: true,
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                itemCount: schemes.length,
+                separatorBuilder: (_, __) =>
+                    Divider(height: 1, color: Colors.white.withOpacity(0.08)),
+                itemBuilder: (ctx, i) {
+                  final s = schemes[i];
+                  final selected = s.id == active.id;
+                  return InkWell(
+                    onTap: () => store.selectScheme(s.id),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 14, vertical: 10),
+                      child: Row(
+                        children: [
+                          Icon(
+                            selected
+                                ? Icons.radio_button_checked
+                                : Icons.radio_button_unchecked,
+                            color: selected ? Colors.white : Colors.white38,
+                            size: 18,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              s.name,
+                              style: TextStyle(
+                                color: selected ? Colors.white : Colors.white70,
+                                fontSize: 14,
+                                fontWeight: selected
+                                    ? FontWeight.w600
+                                    : FontWeight.normal,
                               ),
+                              overflow: TextOverflow.ellipsis,
                             ),
-                            Text(
-                              '${s.controls.length}',
-                              style: const TextStyle(
-                                  color: Colors.white38, fontSize: 12),
-                            ),
-                            const SizedBox(width: 4),
+                          ),
+                          Text(
+                            '${s.controls.length}',
+                            style: const TextStyle(
+                                color: Colors.white38, fontSize: 12),
+                          ),
+                          const SizedBox(width: 4),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.edit_outlined,
+                                color: Colors.white60, size: 17),
+                            onPressed: () => _promptRenameScheme(ctx, s),
+                          ),
+                          IconButton(
+                            visualDensity: VisualDensity.compact,
+                            icon: const Icon(Icons.copy_outlined,
+                                color: Colors.white60, size: 17),
+                            onPressed: () => store.duplicateScheme(s.id),
+                          ),
+                          if (schemes.length > 1)
                             IconButton(
                               visualDensity: VisualDensity.compact,
-                              icon: const Icon(Icons.edit_outlined,
+                              icon: const Icon(Icons.delete_outline,
                                   color: Colors.white60, size: 17),
-                              onPressed: () => _promptRenameScheme(ctx, s),
+                              onPressed: () => store.deleteScheme(s.id),
                             ),
-                            IconButton(
-                              visualDensity: VisualDensity.compact,
-                              icon: const Icon(Icons.copy_outlined,
-                                  color: Colors.white60, size: 17),
-                              onPressed: () => store.duplicateScheme(s.id),
-                            ),
-                            if (schemes.length > 1)
-                              IconButton(
-                                visualDensity: VisualDensity.compact,
-                                icon: const Icon(Icons.delete_outline,
-                                    color: Colors.white60, size: 17),
-                                onPressed: () => store.deleteScheme(s.id),
-                              ),
-                          ],
-                        ),
+                        ],
                       ),
-                    );
-                  },
-                ),
+                    ),
+                  );
+                },
               ),
-              Divider(height: 1, color: Colors.white.withOpacity(0.12)),
+            ),
+            Divider(height: 1, color: Colors.white.withOpacity(0.12)),
 
-              // Bottom actions bar
-              Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                child: Row(
-                  children: [
-                    TextButton.icon(
-                      style: TextButton.styleFrom(
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                      ),
-                      icon: const Icon(Icons.add, size: 18),
-                      label: const Text('新建', style: TextStyle(fontSize: 13)),
-                      onPressed: () => _promptCreateScheme(context),
+            // Bottom actions bar
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                children: [
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
                     ),
-                    TextButton.icon(
-                      style: TextButton.styleFrom(
-                        foregroundColor: Colors.white70,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                      ),
-                      icon: const Icon(Icons.file_download_outlined, size: 17),
-                      label: const Text('导入', style: TextStyle(fontSize: 13)),
-                      onPressed: () => _promptImportJson(context),
+                    icon: const Icon(Icons.add, size: 18),
+                    label: const Text('新建', style: TextStyle(fontSize: 13)),
+                    onPressed: () => _promptCreateScheme(context),
+                  ),
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white70,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
                     ),
-                    TextButton.icon(
-                      style: TextButton.styleFrom(
-                        foregroundColor: Colors.white70,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                      ),
-                      icon: const Icon(Icons.file_upload_outlined, size: 17),
-                      label: const Text('导出', style: TextStyle(fontSize: 13)),
-                      onPressed: () async {
-                        final raw = store.exportActiveJson();
-                        await Clipboard.setData(ClipboardData(text: raw));
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(
-                              content: Text('已复制 JSON 到剪贴板'),
-                              duration: Duration(seconds: 2),
-                            ),
-                          );
-                        }
-                      },
+                    icon: const Icon(Icons.file_download_outlined, size: 17),
+                    label: const Text('导入', style: TextStyle(fontSize: 13)),
+                    onPressed: () => _promptImportJson(context),
+                  ),
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white70,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
                     ),
-                    const Spacer(),
-                    TextButton(
-                      style: TextButton.styleFrom(
-                        foregroundColor: Colors.white54,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                      ),
-                      onPressed: store.resetActiveToFpsPreset,
-                      child: const Text('重置默认', style: TextStyle(fontSize: 12)),
+                    icon: const Icon(Icons.file_upload_outlined, size: 17),
+                    label: const Text('导出', style: TextStyle(fontSize: 13)),
+                    onPressed: () async {
+                      final raw = store.exportActiveJson();
+                      await Clipboard.setData(ClipboardData(text: raw));
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('已复制 JSON 到剪贴板'),
+                            duration: Duration(seconds: 2),
+                          ),
+                        );
+                      }
+                    },
+                  ),
+                  const Spacer(),
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white54,
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
                     ),
-                  ],
-                ),
+                    onPressed: store.resetActiveToFpsPreset,
+                    child: const Text('重置默认', style: TextStyle(fontSize: 12)),
+                  ),
+                ],
               ),
-            ],
-          );
-        }),
-      ),
+            ),
+          ],
+        );
+      }),
     );
   }
 }
 
-class _GameKeyPickerSheet extends StatefulWidget {
+/// Inline frosted-glass key binding picker rendered directly inside
+/// [GameKeymapOverlay] without pushing a modal bottom sheet route.
+/// Defaults to single-key selection; optional combo toggle allows up to [maxKeys].
+class GameKeyPickerPanel extends StatefulWidget {
   final List<String> initialBindings;
   final int maxKeys;
+  final ValueChanged<List<String>> onConfirm;
+  final VoidCallback onCancel;
 
-  const _GameKeyPickerSheet({
+  const GameKeyPickerPanel({
+    super.key,
     required this.initialBindings,
-    required this.maxKeys,
+    this.maxKeys = 3,
+    required this.onConfirm,
+    required this.onCancel,
   });
 
   @override
-  State<_GameKeyPickerSheet> createState() => _GameKeyPickerSheetState();
+  State<GameKeyPickerPanel> createState() => _GameKeyPickerPanelState();
 }
 
-class _GameKeyPickerSheetState extends State<_GameKeyPickerSheet> {
+class _GameKeyPickerPanelState extends State<GameKeyPickerPanel> {
   late List<String> _selected;
+  late bool _comboMode;
   String _activeGroup = GameKeyCatalog.groups.first;
 
   @override
   void initState() {
     super.initState();
     _selected = List<String>.from(widget.initialBindings);
+    _comboMode = _selected.length > 1;
+    if (_selected.isNotEmpty) {
+      final firstSpec = GameKeyCatalog.byId[_selected.first];
+      if (firstSpec != null) {
+        _activeGroup = firstSpec.group;
+      }
+    }
   }
 
-  void _toggleKey(String id) {
+  void _onTapKey(String id) {
     setState(() {
+      if (!_comboMode) {
+        _selected = [id];
+        return;
+      }
       if (_selected.contains(id)) {
         if (_selected.length > 1) {
           _selected.remove(id);
@@ -532,76 +547,167 @@ class _GameKeyPickerSheetState extends State<_GameKeyPickerSheet> {
   Widget build(BuildContext context) {
     final items =
         GameKeyCatalog.all.where((k) => k.group == _activeGroup).toList();
-    return Center(
-      heightFactor: 1.0,
-      child: _FrostedSheetFrame(
-        maxHeightFactor: 0.68,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 12, 8),
-              child: Row(
-                children: [
-                  const Text(
-                    '绑定按键',
-                    style: TextStyle(
+    return _FrostedCardFrame(
+      maxHeightFactor: 0.64,
+      maxWidth: 540,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 12, 8),
+            child: Row(
+              children: [
+                const Text(
+                  '绑定按键',
+                  style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    GameKeyCatalog.formatBindings(_selected),
+                    style: const TextStyle(
                         color: Colors.white,
-                        fontSize: 15,
+                        fontSize: 13,
                         fontWeight: FontWeight.w600),
+                    overflow: TextOverflow.ellipsis,
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
+                ),
+                InkWell(
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: () {
+                    setState(() {
+                      _comboMode = !_comboMode;
+                      if (!_comboMode && _selected.length > 1) {
+                        _selected = [_selected.last];
+                      }
+                    });
+                  },
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                      color: _comboMode ? Colors.white : Colors.white12,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: _comboMode ? Colors.white : Colors.white24,
+                        width: 0.75,
+                      ),
+                    ),
                     child: Text(
-                      GameKeyCatalog.formatBindings(_selected),
-                      style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w500),
-                      overflow: TextOverflow.ellipsis,
+                      '组合键',
+                      style: TextStyle(
+                        color: _comboMode ? Colors.black : Colors.white70,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                      ),
                     ),
                   ),
-                  TextButton(
-                    onPressed: () => setState(() => _selected.clear()),
-                    child:
-                        const Text('清空', style: TextStyle(color: Colors.white54)),
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    foregroundColor: Colors.white70,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
-                  TextButton(
-                    onPressed: _selected.isEmpty
-                        ? null
-                        : () => Navigator.of(context).pop(_selected),
-                    child:
-                        const Text('确定', style: TextStyle(color: Colors.white)),
-                  ),
-                ],
-              ),
-            ),
-            Divider(height: 1, color: Colors.white.withOpacity(0.12)),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              child: Row(
-                children: GameKeyCatalog.groups.map((g) {
-                  final active = g == _activeGroup;
-                  return Padding(
-                    padding: const EdgeInsets.only(right: 8),
-                    child: InkWell(
+                  onPressed: widget.onCancel,
+                  child: const Text('取消', style: TextStyle(fontSize: 13)),
+                ),
+                const SizedBox(width: 6),
+                InkWell(
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: _selected.isEmpty
+                      ? null
+                      : () => widget.onConfirm(List<String>.from(_selected)),
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: _selected.isEmpty ? Colors.white24 : Colors.white,
                       borderRadius: BorderRadius.circular(14),
-                      onTap: () => setState(() => _activeGroup = g),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 5),
-                        decoration: BoxDecoration(
-                          color: active ? Colors.white : Colors.white10,
-                          borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: Text(
+                      '确定',
+                      style: TextStyle(
+                        color: _selected.isEmpty ? Colors.white38 : Colors.black,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Divider(height: 1, color: Colors.white.withOpacity(0.12)),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            child: Row(
+              children: GameKeyCatalog.groups.map((g) {
+                final active = g == _activeGroup;
+                return Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () => setState(() => _activeGroup = g),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: active ? Colors.white : Colors.white10,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: Text(
+                        g,
+                        style: TextStyle(
+                          color: active ? Colors.black : Colors.white70,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
                         ),
-                        child: Text(
-                          g,
-                          style: TextStyle(
-                            color: active ? Colors.black : Colors.white70,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
-                          ),
+                      ),
+                    ),
+                  ),
+                );
+              }).toList(),
+            ),
+          ),
+          Flexible(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 14),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: items.map((spec) {
+                  final isSel = _selected.contains(spec.id);
+                  return InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () => _onTapKey(spec.id),
+                    child: Container(
+                      constraints: const BoxConstraints(minWidth: 52),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 10),
+                      decoration: BoxDecoration(
+                        color: isSel ? Colors.white : const Color(0xFF28282B),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: isSel
+                              ? Colors.white
+                              : Colors.white.withOpacity(0.16),
+                          width: 0.75,
+                        ),
+                      ),
+                      child: Text(
+                        spec.label,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: isSel ? Colors.black : Colors.white,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
                         ),
                       ),
                     ),
@@ -609,48 +715,8 @@ class _GameKeyPickerSheetState extends State<_GameKeyPickerSheet> {
                 }).toList(),
               ),
             ),
-            Flexible(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(12, 4, 12, 14),
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: items.map((spec) {
-                    final isSel = _selected.contains(spec.id);
-                    return InkWell(
-                      borderRadius: BorderRadius.circular(10),
-                      onTap: () => _toggleKey(spec.id),
-                      child: Container(
-                        constraints: const BoxConstraints(minWidth: 52),
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 12, vertical: 10),
-                        decoration: BoxDecoration(
-                          color: isSel ? Colors.white : const Color(0xFF28282B),
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(
-                            color: isSel
-                                ? Colors.white
-                                : Colors.white.withOpacity(0.16),
-                            width: 0.75,
-                          ),
-                        ),
-                        child: Text(
-                          spec.label,
-                          textAlign: TextAlign.center,
-                          style: TextStyle(
-                            color: isSel ? Colors.black : Colors.white,
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    );
-                  }).toList(),
-                ),
-              ),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

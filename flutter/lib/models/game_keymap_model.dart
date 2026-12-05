@@ -416,9 +416,9 @@ class GameKeymapScheme {
           type: KeymapControlType.cameraPad,
           label: '视角',
           x: 0.74,
-          y: 0.50,
-          widthRatio: 0.50,
-          heightRatio: 0.86,
+          y: 0.48,
+          widthRatio: 0.48,
+          heightRatio: 0.76,
           sensitivity: 1.6,
         ),
         GameKeymapControl(
@@ -537,7 +537,6 @@ class GameKeymapStore {
 
   static const String _kSchemesKey = 'game-keymap-schemes-v1';
   static const String _kActiveIdKey = 'game-keymap-active-id';
-  static const String _kEnabledKey = 'game-keymap-enabled';
 
   bool _loaded = false;
   int _idSeq = 0;
@@ -584,12 +583,12 @@ class GameKeymapStore {
       } else {
         activeSchemeId.value = schemes.first.id;
       }
-      final savedEnabled = bind.mainGetLocalOption(key: _kEnabledKey);
-      enabled.value = savedEnabled == 'Y';
     } catch (_) {
       activeSchemeId.value = schemes.first.id;
-      enabled.value = false;
     }
+    // Always start disabled on each remote session; user explicitly enables when gaming.
+    enabled.value = false;
+    editing.value = false;
   }
 
   GameKeymapScheme get activeScheme {
@@ -613,10 +612,13 @@ class GameKeymapStore {
     if (!value) {
       editing.value = false;
     }
-    try {
-      unawaited(bind.mainSetLocalOption(
-          key: _kEnabledKey, value: value ? 'Y' : 'N'));
-    } catch (_) {}
+  }
+
+  /// Reset transient overlay state when entering or leaving a remote session.
+  void resetSessionState() {
+    ensureLoaded();
+    editing.value = false;
+    enabled.value = false;
   }
 
   void setEditing(bool value) {

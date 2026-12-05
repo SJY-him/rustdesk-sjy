@@ -144,7 +144,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _physicalFocusNode.requestFocus();
     HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
     gFFI.inputModel.listenToMouse(true);
-    GameKeymapStore.instance.ensureLoaded();
+    GameKeymapStore.instance.resetSessionState();
     if (isIOS) {
       unawaited(IosPointerLock.instance.attachSession(gFFI).then((_) {
         if (mounted) {
@@ -221,7 +221,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (isIOS) {
       unawaited(IosPointerLock.instance.detachSession(gFFI));
     }
-    GameKeymapStore.instance.setEditing(false);
+    GameKeymapStore.instance.resetSessionState();
     gFFI.imageModel.disposeImage();
     gFFI.cursorModel.disposeImages();
     await gFFI.invokeMethod("enable_soft_keyboard", true);

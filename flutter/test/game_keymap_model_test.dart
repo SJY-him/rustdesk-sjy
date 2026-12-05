@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:flutter/material.dart';
+import 'package:flutter_hbb/mobile/widgets/game_keymap_sheets.dart';
 import 'package:flutter_hbb/models/game_keymap_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -126,6 +128,51 @@ void main() {
             nx: 0.0, ny: 0.95, bindings: wasd, autoSprint: true),
         {'s'},
       );
+    });
+  });
+
+  group('GameKeyPickerPanel widget interactions', () {
+    testWidgets('single-key replaces selection and combo mode appends',
+        (tester) async {
+      List<String>? confirmed;
+      bool cancelled = false;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: GameKeyPickerPanel(
+                initialBindings: const ['space'],
+                onConfirm: (v) => confirmed = v,
+                onCancel: () => cancelled = true,
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Starts on 常用 group since 'space' is in 常用
+      expect(find.text('绑定按键'), findsOneWidget);
+      expect(find.text('SPACE'), findsWidgets);
+
+      // Switch to 字母 group and tap Q -> replaces SPACE with Q
+      await tester.tap(find.text('字母'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Q'));
+      await tester.pumpAndSettle();
+      expect(find.text('SPACE'), findsNothing);
+
+      // Enable 组合键 and tap E -> becomes Q+E
+      await tester.tap(find.text('组合键'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('E'));
+      await tester.pumpAndSettle();
+      expect(find.text('Q+E'), findsOneWidget);
+
+      await tester.tap(find.text('确定'));
+      await tester.pumpAndSettle();
+      expect(confirmed, ['q', 'e']);
+      expect(cancelled, isFalse);
     });
   });
 }
