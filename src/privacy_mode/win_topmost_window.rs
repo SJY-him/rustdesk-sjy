@@ -34,7 +34,10 @@ pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_rustde
 pub const INJECTED_PROCESS_EXE: &'static str = WIN_TOPMOST_INJECTED_PROCESS_EXE;
 pub(super) const PRIVACY_WINDOW_CLASS: &'static str = "RustDeskPrivacyWindowClass";
 pub(super) const PRIVACY_WINDOW_NAME: &'static str = "RustDeskPrivacyWindow";
-const PRIVACY_WINDOW_WAIT_MILLIS: u128 = 1_000;
+const PRIVACY_WINDOW_WAIT_MILLIS: u128 = 1_500;
+const PRIVACY_WINDOW_SHOW_WAIT_MILLIS: u128 = 4_000;
+const PRIVACY_WINDOW_SHOW_RETRY_MILLIS: u128 = 800;
+const PRIVACY_WINDOW_SHOW_FALLBACK_MILLIS: u128 = 1_800;
 const PRIVACY_WINDOW_WAIT_EXTRA_MONITOR_MILLIS: u128 = 500;
 const PRIVACY_WINDOW_POLL_INTERVAL_MILLIS: u64 = 100;
 const WM_RUSTDESK_SHOW_WINDOWS: u32 = WM_APP + 3;
@@ -113,7 +116,7 @@ impl PrivacyMode for PrivacyModeImpl {
         if should_start_broker {
             log::info!("turn_on_privacy, broker not running, try start");
             self.start()?;
-            std::thread::sleep(std::time::Duration::from_millis(1_000));
+            std::thread::sleep(std::time::Duration::from_millis(250));
         }
 
         if let Err(e) = self.show_privacy_windows(conn_id, true) {
@@ -214,7 +217,7 @@ impl PrivacyModeImpl {
             );
         }
 
-        if wait_find_privacy_hwnds(PRIVACY_WINDOW_WAIT_MILLIS).is_ok() {
+        if wait_find_privacy_hwnds(0).is_ok() {
             log::info!("Privacy window is ready");
             return Ok(());
         }
@@ -341,7 +344,7 @@ impl PrivacyModeImpl {
         match set_privacy_windows_visible(&hwnds, true) {
             Ok(_) => {
                 let visible_hwnds =
-                    match wait_find_visible_privacy_hwnds(PRIVACY_WINDOW_WAIT_MILLIS) {
+                    match wait_find_visible_privacy_hwnds(PRIVACY_WINDOW_SHOW_WAIT_MILLIS) {
                         Ok(hwnds) => hwnds,
                         Err(e) => {
                             allow_err!(set_privacy_windows_visible(&hwnds, false));
@@ -455,6 +458,8 @@ fn wait_find_privacy_hwnds_impl(msecs: u128, require_visible: bool) -> ResultTyp
     let msecs = privacy_window_wait_millis(msecs, monitor_rects.len());
 
     let tm_begin = Instant::now();
+    let mut retried_show_msg = false;
+    let mut tried_show_fallback = false;
     loop {
         let hwnds = find_privacy_hwnds()?;
         let visible_hwnds = if require_visible {
@@ -476,8 +481,67 @@ fn wait_find_privacy_hwnds_impl(msecs: u128, require_visible: bool) -> ResultTyp
             });
         }
 
-        if msecs == 0 || tm_begin.elapsed().as_millis() > msecs {
+        let elapsed = tm_begin.elapsed().as_millis();
+        if require_visible && !hwnds.is_empty() {
+            if !retried_show_msg && elapsed >= PRIVACY_WINDOW_SHOW_RETRY_MILLIS {
+                retried_show_msg = true;
+                log::info!(
+                    "Privacy window not visible yet after {}ms (visible={}/{}), resending show message",
+                    elapsed,
+                    visible_hwnds.len(),
+                    hwnds.len()
+                );
+                allow_err!(set_privacy_windows_visible(&hwnds, true));
+            } else if !tried_show_fallback && elapsed >= PRIVACY_WINDOW_SHOW_FALLBACK_MILLIS {
+                tried_show_fallback = true;
+                log::warn!(
+                    "Privacy window still not visible after {}ms (visible={}/{}), falling back to ShowWindowAsync",
+                    elapsed,
+                    visible_hwnds.len(),
+                    hwnds.len()
+                );
+                for &hwnd in &hwnds {
+                    unsafe {
+                        if FALSE == IsWindowVisible(hwnd) {
+                            ShowWindowAsync(hwnd, SW_SHOW);
+                        }
+                    }
+                }
+            }
+        }
+
+        if msecs == 0 || elapsed > msecs {
             let visible = if require_visible { "visible " } else { "" };
+            if msecs > 0 {
+                let details: Vec<String> = hwnds
+                    .iter()
+                    .map(|&h| {
+                        let mut r = RECT {
+                            left: 0,
+                            top: 0,
+                            right: 0,
+                            bottom: 0,
+                        };
+                        let vis = unsafe { FALSE != IsWindowVisible(h) };
+                        let got_rect = unsafe { FALSE != GetWindowRect(h, &mut r) };
+                        if got_rect {
+                            format!("vis={},rect=({},{},{},{})", vis, r.left, r.top, r.right, r.bottom)
+                        } else {
+                            format!("vis={},rect=err", vis)
+                        }
+                    })
+                    .collect();
+                let mon_details: Vec<String> = monitor_rects
+                    .iter()
+                    .map(|r| format!("({},{},{},{})", r.left, r.top, r.right, r.bottom))
+                    .collect();
+                log::warn!(
+                    "Privacy window wait timeout after {}ms: monitors={:?}, windows={:?}",
+                    elapsed,
+                    mon_details,
+                    details
+                );
+            }
             bail!(
                 "Expected {}privacy windows to cover {} monitors, covered {}, found {}",
                 visible,
