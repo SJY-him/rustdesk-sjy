@@ -16,7 +16,6 @@ env:
   RUST_VERSION: "1.75"
   FLUTTER_VERSION: "3.24.5"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
-  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
 
 jobs:
   generate-bridge:
@@ -29,13 +28,6 @@ jobs:
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     needs: [generate-bridge]
     steps:
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - name: Install build tools
         run: |
           brew install nasm yasm
@@ -50,12 +42,14 @@ jobs:
         with:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
 
       - name: Patch Flutter
         run: |
           cd $(dirname $(dirname $(which flutter)))
           if [[ "3.24.5" == "${{ env.FLUTTER_VERSION }}" ]]; then
-            git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+            git apply --check ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff && \
+              git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff || true
           fi
 
       - name: Setup vcpkg
@@ -63,7 +57,19 @@ jobs:
         with:
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
 
+      - name: Resolve vcpkg installed path
+        shell: bash
+        run: echo "VCPKG_INSTALLED_DIR=${VCPKG_ROOT}/installed" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg installed (arm64-ios)
+        id: cache-vcpkg
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VCPKG_INSTALLED_DIR }}
+          key: ios-vcpkg-${{ runner.arch }}-${{ env.VCPKG_COMMIT_ID }}-${{ hashFiles('vcpkg.json') }}
+
       - name: Install vcpkg dependencies (arm64-ios)
+        if: steps.cache-vcpkg.outputs.cache-hit != 'true'
         shell: bash
         run: |
           $VCPKG_ROOT/vcpkg install \
@@ -88,7 +94,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: target/aarch64-apple-ios/release/liblibrustdesk.a
-          key: ios-rust-lib-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'src/**', 'libs/**', 'build.rs') }}
+          key: ios-rust-lib-v2-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'build.rs', 'src/**', '!src/platform/windows.rs', '!src/server/**', '!src/privacy_mode/**', '!src/ui_cm_interface.rs', '!src/tray.rs', 'libs/**') }}
 
       - name: Build Rust core library (aarch64-apple-ios)
         if: steps.cache-rust-lib.outputs.cache-hit != 'true'

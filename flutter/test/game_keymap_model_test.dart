@@ -1,0 +1,131 @@
+import 'dart:convert';
+
+import 'package:flutter_hbb/models/game_keymap_model.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  group('GameKeyCatalog', () {
+    test('has unique ids and valid keyboard USB HID codes', () {
+      final seen = <String>{};
+      for (final spec in GameKeyCatalog.all) {
+        expect(seen.add(spec.id), isTrue, reason: 'Duplicate id: ${spec.id}');
+        if (spec.kind == KeymapBindingKind.keyboard) {
+          expect(spec.usbHid, greaterThan(0),
+              reason: 'Missing usbHid for ${spec.id}');
+        }
+        if (spec.kind == KeymapBindingKind.mouseButton) {
+          expect(spec.mouseButton, isNotNull,
+              reason: 'Missing mouseButton for ${spec.id}');
+        }
+      }
+      expect(GameKeyCatalog.byId['w']?.usbHid, 0x1A);
+      expect(GameKeyCatalog.byId['a']?.usbHid, 0x04);
+      expect(GameKeyCatalog.byId['s']?.usbHid, 0x16);
+      expect(GameKeyCatalog.byId['d']?.usbHid, 0x07);
+      expect(GameKeyCatalog.byId['space']?.usbHid, 0x2C);
+      expect(GameKeyCatalog.byId['shift']?.usbHid, 0xE1);
+      expect(GameKeyCatalog.byId['esc']?.usbHid, 0x29);
+    });
+
+    test('formats combo labels cleanly', () {
+      expect(GameKeyCatalog.formatBindings(['ctrl', 'c']), 'CTRL+C');
+      expect(GameKeyCatalog.formatBindings(['mouse_left']), 'LMB');
+      expect(GameKeyCatalog.formatBindings([]), '?');
+    });
+  });
+
+  group('GameKeymapScheme serialization', () {
+    test('FPS preset round-trips cleanly through JSON', () {
+      final preset = GameKeymapScheme.createFpsPreset();
+      expect(preset.controls.length, greaterThanOrEqualTo(10));
+      expect(
+        preset.controls.any((c) => c.type == KeymapControlType.joystick),
+        isTrue,
+      );
+      expect(
+        preset.controls.any((c) => c.type == KeymapControlType.cameraPad),
+        isTrue,
+      );
+
+      final encoded = json.encode(preset.toJson());
+      final decoded = GameKeymapScheme.fromJson(
+          json.decode(encoded) as Map<String, dynamic>);
+
+      expect(decoded.id, preset.id);
+      expect(decoded.name, preset.name);
+      expect(decoded.opacity, closeTo(preset.opacity, 0.01));
+      expect(decoded.controls.length, preset.controls.length);
+      for (var i = 0; i < preset.controls.length; i++) {
+        expect(decoded.controls[i].id, preset.controls[i].id);
+        expect(decoded.controls[i].type, preset.controls[i].type);
+        expect(decoded.controls[i].label, preset.controls[i].label);
+        expect(decoded.controls[i].bindings, preset.controls[i].bindings);
+        expect(decoded.controls[i].holdToAim, preset.controls[i].holdToAim);
+        expect(decoded.controls[i].toggleMode, preset.controls[i].toggleMode);
+      }
+    });
+  });
+
+  group('computeJoystickActiveKeys', () {
+    const wasd = ['w', 'a', 's', 'd'];
+
+    test('deadzone produces no keys', () {
+      expect(
+        computeJoystickActiveKeys(
+            nx: 0.1, ny: -0.1, bindings: wasd, autoSprint: true),
+        isEmpty,
+      );
+    });
+
+    test('cardinal and diagonal 8-way directions', () {
+      expect(
+        computeJoystickActiveKeys(
+            nx: 0.0, ny: -0.8, bindings: wasd, autoSprint: false),
+        {'w'},
+      );
+      expect(
+        computeJoystickActiveKeys(
+            nx: 0.0, ny: 0.8, bindings: wasd, autoSprint: false),
+        {'s'},
+      );
+      expect(
+        computeJoystickActiveKeys(
+            nx: -0.8, ny: 0.0, bindings: wasd, autoSprint: false),
+        {'a'},
+      );
+      expect(
+        computeJoystickActiveKeys(
+            nx: 0.8, ny: 0.0, bindings: wasd, autoSprint: false),
+        {'d'},
+      );
+      expect(
+        computeJoystickActiveKeys(
+            nx: 0.7, ny: -0.7, bindings: wasd, autoSprint: false),
+        {'w', 'd'},
+      );
+      expect(
+        computeJoystickActiveKeys(
+            nx: -0.7, ny: 0.7, bindings: wasd, autoSprint: false),
+        {'s', 'a'},
+      );
+    });
+
+    test('autoSprint adds shift only on forward full push', () {
+      expect(
+        computeJoystickActiveKeys(
+            nx: 0.0, ny: -0.95, bindings: wasd, autoSprint: true),
+        {'w', 'shift'},
+      );
+      expect(
+        computeJoystickActiveKeys(
+            nx: 0.0, ny: -0.60, bindings: wasd, autoSprint: true),
+        {'w'},
+      );
+      expect(
+        computeJoystickActiveKeys(
+            nx: 0.0, ny: 0.95, bindings: wasd, autoSprint: true),
+        {'s'},
+      );
+    });
+  });
+}

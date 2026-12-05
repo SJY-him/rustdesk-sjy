@@ -8,8 +8,11 @@ import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
+import 'package:flutter_hbb/mobile/widgets/game_keymap_overlay.dart';
+import 'package:flutter_hbb/mobile/widgets/game_keymap_sheets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
+import 'package:flutter_hbb/models/game_keymap_model.dart';
 import 'package:flutter_hbb/utils/ios_pointer_lock.dart';
 import 'package:flutter_keyboard_visibility/flutter_keyboard_visibility.dart';
 import 'package:flutter_svg/svg.dart';
@@ -217,6 +220,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (isIOS) {
       unawaited(IosPointerLock.instance.detachSession(gFFI));
     }
+    GameKeymapStore.instance.setEditing(false);
     gFFI.imageModel.disposeImage();
     gFFI.cursorModel.disposeImages();
     await gFFI.invokeMethod("enable_soft_keyboard", true);
@@ -605,17 +609,28 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   gFFI.canvasModel.updateViewStyle();
                                 });
                               }
-                              return Container(
-                                color: MyTheme.canvasColor,
-                                child: (inputModel.isPhysicalMouse.value &&
-                                        !(isIOS &&
-                                            IosPointerLock
-                                                .instance.isLocked.value))
-                                    ? getBodyForMobile()
-                                    : RawTouchGestureDetectorRegion(
-                                        child: getBodyForMobile(),
-                                        ffi: gFFI,
-                                      ),
+                              return Stack(
+                                children: [
+                                  Container(
+                                    color: MyTheme.canvasColor,
+                                    child: (inputModel.isPhysicalMouse.value &&
+                                            !(isIOS &&
+                                                IosPointerLock
+                                                    .instance.isLocked.value))
+                                        ? getBodyForMobile()
+                                        : RawTouchGestureDetectorRegion(
+                                            child: getBodyForMobile(),
+                                            ffi: gFFI,
+                                          ),
+                                  ),
+                                  if (gFFI.ffiModel.pi.isSet.isTrue &&
+                                      !gFFI.ffiModel.viewOnly &&
+                                      gFFI.ffiModel.keyboard &&
+                                      !gFFI.ffiModel.isPeerAndroid)
+                                    Positioned.fill(
+                                      child: GameKeymapOverlay(ffi: gFFI),
+                                    ),
+                                ],
                               );
                             }),
                           ),
@@ -721,6 +736,40 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   onPressed: () => setState(
                                       () => _showGestureHelp = !_showGestureHelp),
                                 ),
+                              Obx(() {
+                                final store = GameKeymapStore.instance;
+                                store.ensureLoaded();
+                                final active = store.enabled.value;
+                                return GestureDetector(
+                                  onLongPress: () => store.setEnabled(!active),
+                                  child: IconButton(
+                                    color: Colors.white,
+                                    icon: Stack(
+                                      alignment: Alignment.center,
+                                      clipBehavior: Clip.none,
+                                      children: [
+                                        const Icon(Icons.sports_esports),
+                                        if (active)
+                                          Positioned(
+                                            bottom: -4,
+                                            child: Container(
+                                              width: 4,
+                                              height: 4,
+                                              decoration: const BoxDecoration(
+                                                color: Colors.white,
+                                                shape: BoxShape.circle,
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                    onPressed: () {
+                                      setState(() => _showEdit = false);
+                                      showGameKeymapManagerSheet(context);
+                                    },
+                                  ),
+                                );
+                              }),
                             ]) +
                   (isWeb
                       ? []
@@ -954,6 +1003,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final y = size.height;
     final mobileActionMenus = _getMobileActionMenus();
     final menus = [
+      if (!gFFI.ffiModel.viewOnly &&
+          gFFI.ffiModel.keyboard &&
+          !gFFI.ffiModel.isPeerAndroid)
+        TTextMenu(
+          child: const Text('按键方案'),
+          trailingIcon: const Icon(Icons.sports_esports, size: 18),
+          onPressed: () => showGameKeymapManagerSheet(context),
+        ),
       if (isIOS)
         TTextMenu(
           child: const Text('鼠标与滚轮速度'),
