@@ -48,6 +48,10 @@ void main() {
         preset.controls.any((c) => c.type == KeymapControlType.cameraPad),
         isTrue,
       );
+      expect(
+        preset.controls.any((c) => c.type == KeymapControlType.toggleGroup),
+        isTrue,
+      );
 
       final encoded = json.encode(preset.toJson());
       final decoded = GameKeymapScheme.fromJson(
@@ -64,6 +68,8 @@ void main() {
         expect(decoded.controls[i].bindings, preset.controls[i].bindings);
         expect(decoded.controls[i].holdToAim, preset.controls[i].holdToAim);
         expect(decoded.controls[i].toggleMode, preset.controls[i].toggleMode);
+        expect(decoded.controls[i].targetControlIds,
+            preset.controls[i].targetControlIds);
       }
     });
   });
@@ -173,6 +179,51 @@ void main() {
       await tester.pumpAndSettle();
       expect(confirmed, ['q', 'e']);
       expect(cancelled, isFalse);
+    });
+  });
+
+  group('GameToggleTargetsPanel widget interactions', () {
+    testWidgets('selects, clears, and confirms managed target controls',
+        (tester) async {
+      final preset = GameKeymapScheme.createFpsPreset();
+      final candidates = preset.controls
+          .where((c) => c.type != KeymapControlType.toggleGroup)
+          .take(4)
+          .toList();
+      List<String>? confirmed;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: GameToggleTargetsPanel(
+                candidates: candidates,
+                initialSelectedIds: [candidates[0].id, candidates[1].id],
+                onConfirm: (v) => confirmed = v,
+                onCancel: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('控制项 (2/4)'), findsOneWidget);
+
+      await tester.tap(find.text('全选'));
+      await tester.pumpAndSettle();
+      expect(find.text('控制项 (4/4)'), findsOneWidget);
+
+      await tester.tap(find.text('清空'));
+      await tester.pumpAndSettle();
+      expect(find.text('控制项 (0/4)'), findsOneWidget);
+
+      await tester.tap(find.text(candidates[0].label));
+      await tester.pumpAndSettle();
+      expect(find.text('控制项 (1/4)'), findsOneWidget);
+
+      await tester.tap(find.text('确定'));
+      await tester.pumpAndSettle();
+      expect(confirmed, [candidates[0].id]);
     });
   });
 }

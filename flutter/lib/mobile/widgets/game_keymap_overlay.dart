@@ -25,9 +25,12 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
   late final GameKeymapInputDispatcher _dispatcher;
   final List<Worker> _workers = [];
   String? _selectedControlId;
+  final Set<String> _activeHideToggleIds = <String>{};
   bool _keyPickerOpen = false;
   List<String> _keyPickerInitial = const ['space'];
   ValueChanged<List<String>>? _keyPickerOnConfirm;
+  bool _targetsPickerOpen = false;
+  String? _targetsPickerOwnerId;
 
   @override
   void initState() {
@@ -36,14 +39,28 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
     _store.ensureLoaded();
     _dispatcher = GameKeymapInputDispatcher(widget.ffi);
     _workers.addAll([
-      ever(_store.enabled, (_) => _dispatcher.releaseAll()),
+      ever(_store.enabled, (_) {
+        _dispatcher.releaseAll();
+        if (mounted) {
+          setState(() {
+            _activeHideToggleIds.clear();
+            _targetsPickerOpen = false;
+            _targetsPickerOwnerId = null;
+          });
+        }
+      }),
       ever(_store.editing, (bool isEditing) {
         _dispatcher.releaseAll();
-        if (!isEditing && mounted) {
+        if (mounted) {
           setState(() {
-            _selectedControlId = null;
-            _keyPickerOpen = false;
-            _keyPickerOnConfirm = null;
+            _activeHideToggleIds.clear();
+            if (!isEditing) {
+              _selectedControlId = null;
+              _keyPickerOpen = false;
+              _keyPickerOnConfirm = null;
+              _targetsPickerOpen = false;
+              _targetsPickerOwnerId = null;
+            }
           });
         }
       }),
@@ -51,9 +68,12 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
         _dispatcher.releaseAll();
         if (mounted) {
           setState(() {
+            _activeHideToggleIds.clear();
             _selectedControlId = null;
             _keyPickerOpen = false;
             _keyPickerOnConfirm = null;
+            _targetsPickerOpen = false;
+            _targetsPickerOwnerId = null;
           });
         }
       }),
@@ -93,6 +113,31 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
     setState(() {
       _keyPickerOpen = false;
       _keyPickerOnConfirm = null;
+    });
+  }
+
+  void _openTargetsPicker(String ownerControlId) {
+    setState(() {
+      _targetsPickerOwnerId = ownerControlId;
+      _targetsPickerOpen = true;
+    });
+  }
+
+  void _closeTargetsPicker() {
+    setState(() {
+      _targetsPickerOpen = false;
+      _targetsPickerOwnerId = null;
+    });
+  }
+
+  void _toggleHideGroup(String toggleControlId) {
+    setState(() {
+      if (_activeHideToggleIds.contains(toggleControlId)) {
+        _activeHideToggleIds.remove(toggleControlId);
+      } else {
+        _dispatcher.releaseAll();
+        _activeHideToggleIds.add(toggleControlId);
+      }
     });
   }
 
@@ -152,11 +197,32 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
       final controls = scheme.controls;
       final opacity = scheme.opacity;
 
-      // Render camera pads underneath buttons/joysticks so buttons always win hit-test.
-      final cameraPads =
-          controls.where((c) => c.type == KeymapControlType.cameraPad).toList();
-      final interactiveControls =
-          controls.where((c) => c.type != KeymapControlType.cameraPad).toList();
+      // In live mode, compute the union of all control ids hidden by active toggleGroup buttons.
+      final hiddenControlIds = <String>{};
+      if (!isEditing && _activeHideToggleIds.isNotEmpty) {
+        for (final c in controls) {
+          if (c.type == KeymapControlType.toggleGroup &&
+              _activeHideToggleIds.contains(c.id)) {
+            hiddenControlIds.addAll(c.targetControlIds);
+          }
+        }
+      }
+
+      // Render camera pads underneath buttons/joysticks; keep toggleGroup buttons on top.
+      final cameraPads = controls
+          .where((c) =>
+              c.type == KeymapControlType.cameraPad &&
+              (isEditing || !hiddenControlIds.contains(c.id)))
+          .toList();
+      final interactiveControls = controls
+          .where((c) =>
+              c.type != KeymapControlType.cameraPad &&
+              c.type != KeymapControlType.toggleGroup &&
+              (isEditing || !hiddenControlIds.contains(c.id)))
+          .toList();
+      final toggleControls = controls
+          .where((c) => c.type == KeymapControlType.toggleGroup)
+          .toList();
 
       GameKeymapControl? selectedControl;
       if (isEditing && _selectedControlId != null) {
@@ -167,6 +233,25 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
           }
         }
       }
+
+      // Highlight targets managed by the currently selected toggleGroup in edit mode.
+      final managedHighlightIds = (isEditing &&
+              selectedControl != null &&
+              selectedControl.type == KeymapControlType.toggleGroup)
+          ? selectedControl.targetControlIds.toSet()
+          : const <String>{};
+
+      GameKeymapControl? targetsOwner;
+      if (isEditing && _targetsPickerOpen && _targetsPickerOwnerId != null) {
+        for (final c in controls) {
+          if (c.id == _targetsPickerOwnerId) {
+            targetsOwner = c;
+            break;
+          }
+        }
+      }
+
+      final anyModalOpen = _keyPickerOpen || (_targetsPickerOpen && targetsOwner != null);
 
       return LayoutBuilder(
         builder: (context, constraints) {
@@ -195,6 +280,7 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
                   area: area,
                   isEditing: isEditing,
                   isSelected: ctrl.id == _selectedControlId,
+                  isManagedHighlight: managedHighlightIds.contains(ctrl.id),
                 ),
 
               // Layer 2: Joysticks & Key buttons
@@ -205,6 +291,18 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
                   opacity: opacity,
                   isEditing: isEditing,
                   isSelected: ctrl.id == _selectedControlId,
+                  isManagedHighlight: managedHighlightIds.contains(ctrl.id),
+                ),
+
+              // Layer 2.5: ToggleGroup visibility buttons (always on top, never self-hidden)
+              for (final ctrl in toggleControls)
+                _buildPositionedCircleControl(
+                  ctrl: ctrl,
+                  area: area,
+                  opacity: opacity,
+                  isEditing: isEditing,
+                  isSelected: ctrl.id == _selectedControlId,
+                  isManagedHighlight: false,
                 ),
 
               // Layer 3: Edit mode top toolbar
@@ -219,13 +317,13 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
                 ),
 
               // Layer 4: Edit mode bottom inspector for selected control
-              if (isEditing && selectedControl != null && !_keyPickerOpen)
+              if (isEditing && selectedControl != null && !anyModalOpen)
                 Positioned(
                   bottom: 64,
                   left: 12,
                   right: 12,
                   child: Center(
-                    child: _buildInspectorBar(selectedControl),
+                    child: _buildInspectorBar(selectedControl, controls),
                   ),
                 ),
 
@@ -258,6 +356,42 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
                     ],
                   ),
                 ),
+
+              // Layer 6: Inline toggle-targets multi-select panel
+              if (isEditing && _targetsPickerOpen && targetsOwner != null)
+                Positioned.fill(
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () {},
+                        child: Container(color: const Color(0x66000000)),
+                      ),
+                      Center(
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 56, 16, 64),
+                          child: GameToggleTargetsPanel(
+                            key: ValueKey('targets_${targetsOwner.id}'),
+                            candidates: controls
+                                .where((c) =>
+                                    c.id != targetsOwner!.id &&
+                                    c.type != KeymapControlType.toggleGroup)
+                                .toList(),
+                            initialSelectedIds: targetsOwner.targetControlIds,
+                            onCancel: _closeTargetsPicker,
+                            onConfirm: (selectedIds) {
+                              final owner = targetsOwner!;
+                              _closeTargetsPicker();
+                              _store.updateControl(
+                                  owner.copyWith(targetControlIds: selectedIds));
+                            },
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
             ],
           );
         },
@@ -270,6 +404,7 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
     required Size area,
     required bool isEditing,
     required bool isSelected,
+    required bool isManagedHighlight,
   }) {
     final w = (ctrl.widthRatio * area.width).clamp(80.0, area.width);
     final h = (ctrl.heightRatio * area.height).clamp(80.0, area.height);
@@ -290,6 +425,7 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
           ? _EditableCameraPad(
               control: ctrl,
               selected: isSelected,
+              managedHighlight: isManagedHighlight,
               area: area,
               onSelect: () => setState(() => _selectedControlId = ctrl.id),
               onUpdate: _store.updateControl,
@@ -307,6 +443,7 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
     required double opacity,
     required bool isEditing,
     required bool isSelected,
+    required bool isManagedHighlight,
   }) {
     final d = ctrl.size;
     final left = (ctrl.x * area.width - d / 2)
@@ -315,6 +452,30 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
     final top = (ctrl.y * area.height - d / 2)
         .clamp(0.0, math.max(0.0, area.height - d))
         .toDouble();
+
+    Widget liveChild;
+    switch (ctrl.type) {
+      case KeymapControlType.joystick:
+        liveChild = _LiveJoystick(
+          control: ctrl,
+          dispatcher: _dispatcher,
+        );
+        break;
+      case KeymapControlType.toggleGroup:
+        liveChild = _LiveToggleGroupButton(
+          control: ctrl,
+          isHidden: _activeHideToggleIds.contains(ctrl.id),
+          onToggle: () => _toggleHideGroup(ctrl.id),
+        );
+        break;
+      case KeymapControlType.keyButton:
+      case KeymapControlType.cameraPad:
+        liveChild = _LiveKeyButton(
+          control: ctrl,
+          dispatcher: _dispatcher,
+        );
+        break;
+    }
 
     return Positioned(
       key: ValueKey('ctrl_${ctrl.id}_${isEditing ? 'e' : 'l'}'),
@@ -326,21 +487,17 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
           ? _EditableCircleControl(
               control: ctrl,
               selected: isSelected,
+              managedHighlight: isManagedHighlight,
               area: area,
               onSelect: () => setState(() => _selectedControlId = ctrl.id),
               onUpdate: _store.updateControl,
             )
           : Opacity(
-              opacity: opacity,
-              child: ctrl.type == KeymapControlType.joystick
-                  ? _LiveJoystick(
-                      control: ctrl,
-                      dispatcher: _dispatcher,
-                    )
-                  : _LiveKeyButton(
-                      control: ctrl,
-                      dispatcher: _dispatcher,
-                    ),
+              opacity: ctrl.type == KeymapControlType.toggleGroup &&
+                      _activeHideToggleIds.contains(ctrl.id)
+                  ? math.max(opacity, 0.85)
+                  : opacity,
+              child: liveChild,
             ),
     );
   }
@@ -409,6 +566,15 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
                       setState(() => _selectedControlId = added.id);
                     },
                   ),
+                  _barAction(
+                    icon: Icons.visibility_outlined,
+                    label: '显隐',
+                    onTap: () {
+                      final added =
+                          _store.addControl(KeymapControlType.toggleGroup);
+                      setState(() => _selectedControlId = added.id);
+                    },
+                  ),
                   _barDivider(),
                   InkWell(
                     borderRadius: BorderRadius.circular(14),
@@ -439,7 +605,13 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
     );
   }
 
-  Widget _buildInspectorBar(GameKeymapControl ctrl) {
+  Widget _buildInspectorBar(
+      GameKeymapControl ctrl, List<GameKeymapControl> allControls) {
+    final validTargetCount = ctrl.type == KeymapControlType.toggleGroup
+        ? ctrl.targetControlIds
+            .where((id) => allControls.any((c) => c.id == id))
+            .length
+        : 0;
     return ClipRRect(
       borderRadius: BorderRadius.circular(16),
       child: BackdropFilter(
@@ -512,6 +684,19 @@ class _GameKeymapOverlayState extends State<GameKeymapOverlay>
                                 active: ctrl.toggleMode,
                                 onTap: () => _store.updateControl(ctrl.copyWith(
                                     toggleMode: !ctrl.toggleMode)),
+                              ),
+                            ] else if (ctrl.type ==
+                                KeymapControlType.toggleGroup) ...[
+                              _pillChip(
+                                label: '控制项: $validTargetCount',
+                                active: validTargetCount > 0,
+                                onTap: () => _openTargetsPicker(ctrl.id),
+                              ),
+                              const SizedBox(width: 6),
+                              _pillChip(
+                                label: '文字: ${ctrl.label}',
+                                active: false,
+                                onTap: () => _promptEditLabel(ctrl),
                               ),
                             ] else if (ctrl.type ==
                                 KeymapControlType.joystick) ...[
@@ -1048,9 +1233,76 @@ class _LiveKeyButtonState extends State<_LiveKeyButton> {
   }
 }
 
+/// Tap button that hides/shows its configured [targetControlIds]
+/// (including camera pads) so underlying game UI becomes directly tappable.
+class _LiveToggleGroupButton extends StatelessWidget {
+  final GameKeymapControl control;
+  final bool isHidden;
+  final VoidCallback onToggle;
+
+  const _LiveToggleGroupButton({
+    required this.control,
+    required this.isHidden,
+    required this.onToggle,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final d = control.size;
+    final iconSize = (d * 0.38).clamp(14.0, 24.0);
+    final fontSize = (d * 0.19).clamp(8.5, 12.0);
+    final fg = isHidden ? Colors.black : Colors.white;
+
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (_) => onToggle(),
+      child: Container(
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: isHidden
+              ? Colors.white.withOpacity(0.90)
+              : const Color(0x661C1C1E),
+          border: Border.all(
+            color: isHidden ? Colors.white : Colors.white.withOpacity(0.55),
+            width: isHidden ? 1.8 : 1.1,
+          ),
+        ),
+        alignment: Alignment.center,
+        padding: const EdgeInsets.all(4),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              isHidden
+                  ? Icons.visibility_off_outlined
+                  : Icons.visibility_outlined,
+              size: iconSize,
+              color: fg,
+            ),
+            if (control.label.isNotEmpty)
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  control.label,
+                  style: TextStyle(
+                    color: fg,
+                    fontSize: fontSize,
+                    fontWeight: FontWeight.w600,
+                    height: 1.05,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _EditableCircleControl extends StatelessWidget {
   final GameKeymapControl control;
   final bool selected;
+  final bool managedHighlight;
   final Size area;
   final VoidCallback onSelect;
   final ValueChanged<GameKeymapControl> onUpdate;
@@ -1058,6 +1310,7 @@ class _EditableCircleControl extends StatelessWidget {
   const _EditableCircleControl({
     required this.control,
     required this.selected,
+    required this.managedHighlight,
     required this.area,
     required this.onSelect,
     required this.onUpdate,
@@ -1067,6 +1320,7 @@ class _EditableCircleControl extends StatelessWidget {
   Widget build(BuildContext context) {
     final d = control.size;
     final fontSize = (d * 0.24).clamp(10.0, 16.0);
+    final isToggle = control.type == KeymapControlType.toggleGroup;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: onSelect,
@@ -1079,25 +1333,59 @@ class _EditableCircleControl extends StatelessWidget {
       child: Container(
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          color: selected ? const Color(0xAA2C2C2E) : const Color(0x781C1C1E),
+          color: selected
+              ? const Color(0xAA2C2C2E)
+              : managedHighlight
+                  ? Colors.white.withOpacity(0.20)
+                  : const Color(0x781C1C1E),
           border: Border.all(
-            color: selected ? Colors.white : Colors.white.withOpacity(0.55),
-            width: selected ? 2.2 : 1.1,
+            color: selected
+                ? Colors.white
+                : managedHighlight
+                    ? Colors.white.withOpacity(0.92)
+                    : Colors.white.withOpacity(0.55),
+            width: selected
+                ? 2.2
+                : managedHighlight
+                    ? 1.8
+                    : 1.1,
           ),
         ),
         alignment: Alignment.center,
         padding: const EdgeInsets.all(4),
-        child: FittedBox(
-          fit: BoxFit.scaleDown,
-          child: Text(
-            control.label,
-            style: TextStyle(
-              color: Colors.white,
-              fontSize: fontSize,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ),
+        child: isToggle
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.visibility_outlined,
+                    size: (d * 0.34).clamp(13.0, 22.0),
+                    color: Colors.white,
+                  ),
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      control.label,
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: (d * 0.19).clamp(8.5, 12.0),
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              )
+            : FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  control.label,
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: fontSize,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
       ),
     );
   }
@@ -1106,6 +1394,7 @@ class _EditableCircleControl extends StatelessWidget {
 class _EditableCameraPad extends StatelessWidget {
   final GameKeymapControl control;
   final bool selected;
+  final bool managedHighlight;
   final Size area;
   final VoidCallback onSelect;
   final ValueChanged<GameKeymapControl> onUpdate;
@@ -1113,6 +1402,7 @@ class _EditableCameraPad extends StatelessWidget {
   const _EditableCameraPad({
     required this.control,
     required this.selected,
+    required this.managedHighlight,
     required this.area,
     required this.onSelect,
     required this.onUpdate,
@@ -1138,13 +1428,21 @@ class _EditableCameraPad extends StatelessWidget {
               decoration: BoxDecoration(
                 color: selected
                     ? Colors.white.withOpacity(0.14)
-                    : Colors.white.withOpacity(0.07),
+                    : managedHighlight
+                        ? Colors.white.withOpacity(0.12)
+                        : Colors.white.withOpacity(0.07),
                 borderRadius: BorderRadius.circular(14),
                 border: Border.all(
                   color: selected
                       ? Colors.white
-                      : Colors.white.withOpacity(0.38),
-                  width: selected ? 1.8 : 1.0,
+                      : managedHighlight
+                          ? Colors.white.withOpacity(0.85)
+                          : Colors.white.withOpacity(0.38),
+                  width: selected
+                      ? 1.8
+                      : managedHighlight
+                          ? 1.6
+                          : 1.0,
                 ),
               ),
               alignment: Alignment.center,

@@ -11,6 +11,7 @@ enum KeymapControlType {
   joystick,
   keyButton,
   cameraPad,
+  toggleGroup,
 }
 
 enum KeymapBindingKind {
@@ -244,6 +245,7 @@ class GameKeymapControl {
   final bool autoSprint; // joystick outer-ring Shift
   final bool holdToAim; // keyButton drag-to-look while held
   final bool toggleMode; // keyButton tap-to-latch
+  final List<String> targetControlIds; // toggleGroup managed control ids
 
   const GameKeymapControl({
     required this.id,
@@ -259,6 +261,7 @@ class GameKeymapControl {
     this.autoSprint = false,
     this.holdToAim = false,
     this.toggleMode = false,
+    this.targetControlIds = const [],
   });
 
   GameKeymapControl copyWith({
@@ -275,6 +278,7 @@ class GameKeymapControl {
     bool? autoSprint,
     bool? holdToAim,
     bool? toggleMode,
+    List<String>? targetControlIds,
   }) {
     return GameKeymapControl(
       id: id ?? this.id,
@@ -290,6 +294,8 @@ class GameKeymapControl {
       autoSprint: autoSprint ?? this.autoSprint,
       holdToAim: holdToAim ?? this.holdToAim,
       toggleMode: toggleMode ?? this.toggleMode,
+      targetControlIds:
+          targetControlIds ?? List<String>.from(this.targetControlIds),
     );
   }
 
@@ -307,6 +313,7 @@ class GameKeymapControl {
         'autoSprint': autoSprint,
         'holdToAim': holdToAim,
         'toggleMode': toggleMode,
+        if (targetControlIds.isNotEmpty) 'targetControlIds': targetControlIds,
       };
 
   factory GameKeymapControl.fromJson(Map<String, dynamic> json) {
@@ -319,12 +326,19 @@ class GameKeymapControl {
     final bindings = rawBindings is List
         ? rawBindings.map((e) => e.toString()).toList()
         : <String>[];
+    final rawTargets = json['targetControlIds'];
+    final targetControlIds = rawTargets is List
+        ? rawTargets.map((e) => e.toString()).toList()
+        : <String>[];
     return GameKeymapControl(
       id: (json['id'] as String?)?.isNotEmpty == true
           ? json['id'] as String
           : 'ctrl_${DateTime.now().microsecondsSinceEpoch}',
       type: type,
-      label: json['label'] as String? ?? GameKeyCatalog.formatBindings(bindings),
+      label: json['label'] as String? ??
+          (type == KeymapControlType.toggleGroup
+              ? '显隐'
+              : GameKeyCatalog.formatBindings(bindings)),
       bindings: bindings,
       x: ((json['x'] as num?)?.toDouble() ?? 0.5).clamp(0.02, 0.98).toDouble(),
       y: ((json['y'] as num?)?.toDouble() ?? 0.5).clamp(0.04, 0.96).toDouble(),
@@ -344,6 +358,7 @@ class GameKeymapControl {
       autoSprint: json['autoSprint'] == true,
       holdToAim: json['holdToAim'] == true,
       toggleMode: json['toggleMode'] == true,
+      targetControlIds: targetControlIds,
     );
   }
 }
@@ -526,6 +541,27 @@ class GameKeymapScheme {
           y: 0.12,
           size: 44,
         ),
+        GameKeymapControl(
+          id: 'toggle_combat_ui',
+          type: KeymapControlType.toggleGroup,
+          label: '显隐',
+          x: 0.94,
+          y: 0.12,
+          size: 46,
+          targetControlIds: [
+            'cam_right',
+            'joy_wasd',
+            'btn_fire',
+            'btn_aim',
+            'btn_jump',
+            'btn_reload',
+            'btn_crouch',
+            'btn_interact',
+            'btn_skill_e',
+            'btn_sprint',
+            'btn_tab',
+          ],
+        ),
       ],
     );
   }
@@ -677,6 +713,24 @@ class GameKeymapStore {
     return scheme;
   }
 
+  List<GameKeymapControl> _cloneControlsWithNewIds(
+      List<GameKeymapControl> source) {
+    final idMap = <String, String>{};
+    for (final c in source) {
+      idMap[c.id] = _nextId('ctrl');
+    }
+    return source.map((c) {
+      final remappedTargets = c.targetControlIds
+          .map((tid) => idMap[tid])
+          .whereType<String>()
+          .toList();
+      return c.copyWith(
+        id: idMap[c.id]!,
+        targetControlIds: remappedTargets,
+      );
+    }).toList();
+  }
+
   GameKeymapScheme duplicateScheme(String sourceId) {
     ensureLoaded();
     final src = schemes.firstWhere(
@@ -686,9 +740,7 @@ class GameKeymapStore {
     final copy = src.copyWith(
       id: _nextId('scheme'),
       name: '${src.name} 副本',
-      controls: src.controls
-          .map((c) => c.copyWith(id: _nextId('ctrl')))
-          .toList(),
+      controls: _cloneControlsWithNewIds(src.controls),
     );
     schemes.add(copy);
     selectScheme(copy.id);
@@ -735,8 +787,12 @@ class GameKeymapStore {
     _saveSchemes();
   }
 
-  GameKeymapControl addControl(KeymapControlType type,
-      {List<String>? bindings, String? label}) {
+  GameKeymapControl addControl(
+    KeymapControlType type, {
+    List<String>? bindings,
+    String? label,
+    List<String>? targetControlIds,
+  }) {
     ensureLoaded();
     final idx = schemes.indexWhere((s) => s.id == activeSchemeId.value);
     final scheme = idx >= 0 ? schemes[idx] : activeScheme;
@@ -759,10 +815,26 @@ class GameKeymapStore {
           type: KeymapControlType.cameraPad,
           label: label ?? '视角',
           x: 0.74,
-          y: 0.50,
+          y: 0.48,
           widthRatio: 0.48,
-          heightRatio: 0.80,
+          heightRatio: 0.76,
           sensitivity: 1.6,
+        );
+        break;
+      case KeymapControlType.toggleGroup:
+        final defaultTargets = targetControlIds ??
+            scheme.controls
+                .where((c) => c.type != KeymapControlType.toggleGroup)
+                .map((c) => c.id)
+                .toList();
+        ctrl = GameKeymapControl(
+          id: _nextId('toggle'),
+          type: KeymapControlType.toggleGroup,
+          label: label ?? '显隐',
+          x: 0.92,
+          y: 0.14,
+          size: 48,
+          targetControlIds: defaultTargets,
         );
         break;
       case KeymapControlType.keyButton:
@@ -821,8 +893,15 @@ class GameKeymapStore {
     final idx = schemes.indexWhere((s) => s.id == activeSchemeId.value);
     if (idx < 0) return;
     final scheme = schemes[idx];
-    final nextControls =
-        scheme.controls.where((c) => c.id != controlId).toList();
+    final nextControls = scheme.controls
+        .where((c) => c.id != controlId)
+        .map((c) => c.targetControlIds.contains(controlId)
+            ? c.copyWith(
+                targetControlIds: c.targetControlIds
+                    .where((tid) => tid != controlId)
+                    .toList())
+            : c)
+        .toList();
     schemes[idx] = scheme.copyWith(controls: nextControls);
     _saveSchemes();
   }
@@ -840,9 +919,7 @@ class GameKeymapStore {
           GameKeymapScheme.fromJson(Map<String, dynamic>.from(decoded));
       final imported = parsed.copyWith(
         id: _nextId('scheme'),
-        controls: parsed.controls
-            .map((c) => c.copyWith(id: _nextId('ctrl')))
-            .toList(),
+        controls: _cloneControlsWithNewIds(parsed.controls),
       );
       schemes.add(imported);
       selectScheme(imported.id);

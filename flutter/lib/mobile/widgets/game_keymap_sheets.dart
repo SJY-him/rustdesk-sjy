@@ -721,3 +721,222 @@ class _GameKeyPickerPanelState extends State<GameKeyPickerPanel> {
     );
   }
 }
+
+/// Inline multi-select panel for picking which controls (buttons, joysticks,
+/// camera pads) are controlled by a [KeymapControlType.toggleGroup] button.
+class GameToggleTargetsPanel extends StatefulWidget {
+  final List<GameKeymapControl> candidates;
+  final List<String> initialSelectedIds;
+  final ValueChanged<List<String>> onConfirm;
+  final VoidCallback onCancel;
+
+  const GameToggleTargetsPanel({
+    super.key,
+    required this.candidates,
+    required this.initialSelectedIds,
+    required this.onConfirm,
+    required this.onCancel,
+  });
+
+  @override
+  State<GameToggleTargetsPanel> createState() => _GameToggleTargetsPanelState();
+}
+
+class _GameToggleTargetsPanelState extends State<GameToggleTargetsPanel> {
+  late Set<String> _selectedIds;
+
+  @override
+  void initState() {
+    super.initState();
+    final validIds = widget.candidates.map((c) => c.id).toSet();
+    _selectedIds = widget.initialSelectedIds
+        .where((id) => validIds.contains(id))
+        .toSet();
+  }
+
+  IconData _iconForType(KeymapControlType type) {
+    switch (type) {
+      case KeymapControlType.cameraPad:
+        return Icons.crop_free;
+      case KeymapControlType.joystick:
+        return Icons.control_camera;
+      case KeymapControlType.keyButton:
+        return Icons.radio_button_unchecked;
+      case KeymapControlType.toggleGroup:
+        return Icons.visibility_outlined;
+    }
+  }
+
+  String _subtitleFor(GameKeymapControl c) {
+    switch (c.type) {
+      case KeymapControlType.cameraPad:
+        return '视角滑屏区';
+      case KeymapControlType.joystick:
+        return 'WASD 摇杆';
+      case KeymapControlType.keyButton:
+        return GameKeyCatalog.formatBindings(c.bindings);
+      case KeymapControlType.toggleGroup:
+        return '显隐键';
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final total = widget.candidates.length;
+    return _FrostedCardFrame(
+      maxHeightFactor: 0.68,
+      maxWidth: 500,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 12, 8),
+            child: Row(
+              children: [
+                Text(
+                  '控制项 (${_selectedIds.length}/$total)',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const Spacer(),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    foregroundColor: Colors.white70,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () {
+                    setState(() {
+                      _selectedIds =
+                          widget.candidates.map((c) => c.id).toSet();
+                    });
+                  },
+                  child: const Text('全选', style: TextStyle(fontSize: 12)),
+                ),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    foregroundColor: Colors.white54,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: () => setState(() => _selectedIds.clear()),
+                  child: const Text('清空', style: TextStyle(fontSize: 12)),
+                ),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    foregroundColor: Colors.white70,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: Size.zero,
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: widget.onCancel,
+                  child: const Text('取消', style: TextStyle(fontSize: 12)),
+                ),
+                const SizedBox(width: 4),
+                InkWell(
+                  borderRadius: BorderRadius.circular(14),
+                  onTap: () {
+                    final ordered = widget.candidates
+                        .where((c) => _selectedIds.contains(c.id))
+                        .map((c) => c.id)
+                        .toList();
+                    widget.onConfirm(ordered);
+                  },
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    child: const Text(
+                      '确定',
+                      style: TextStyle(
+                        color: Colors.black,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Divider(height: 1, color: Colors.white.withOpacity(0.12)),
+          Flexible(
+            child: ListView.separated(
+              shrinkWrap: true,
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              itemCount: widget.candidates.length,
+              separatorBuilder: (_, __) =>
+                  Divider(height: 1, color: Colors.white.withOpacity(0.08)),
+              itemBuilder: (ctx, i) {
+                final c = widget.candidates[i];
+                final checked = _selectedIds.contains(c.id);
+                final sub = _subtitleFor(c);
+                return InkWell(
+                  onTap: () {
+                    setState(() {
+                      if (checked) {
+                        _selectedIds.remove(c.id);
+                      } else {
+                        _selectedIds.add(c.id);
+                      }
+                    });
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 10),
+                    child: Row(
+                      children: [
+                        Icon(
+                          checked
+                              ? Icons.check_box
+                              : Icons.check_box_outline_blank,
+                          color: checked ? Colors.white : Colors.white38,
+                          size: 19,
+                        ),
+                        const SizedBox(width: 10),
+                        Icon(
+                          _iconForType(c.type),
+                          color: Colors.white60,
+                          size: 16,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            c.label,
+                            style: TextStyle(
+                              color: checked ? Colors.white : Colors.white70,
+                              fontSize: 14,
+                              fontWeight: checked
+                                  ? FontWeight.w600
+                                  : FontWeight.normal,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        if (sub != c.label)
+                          Text(
+                            sub,
+                            style: const TextStyle(
+                                color: Colors.white38, fontSize: 12),
+                          ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
