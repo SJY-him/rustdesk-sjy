@@ -404,6 +404,10 @@ pub fn session_get_flutter_option(session_id: SessionID, k: String) -> Option<St
 
 pub fn session_set_flutter_option(session_id: SessionID, k: String, v: String) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        if k == "__query_text_caret__" {
+            session.query_text_caret();
+            return;
+        }
         session.save_flutter_option(k, v);
     }
 }

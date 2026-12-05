@@ -166,6 +166,203 @@ pub fn get_cursor_pos() -> Option<(i32, i32)> {
     }
 }
 
+fn is_valid_screen_caret_rect(left: i32, top: i32, right: i32, bottom: i32) -> bool {
+    if right < left || bottom < top {
+        return false;
+    }
+    if left == 0 && top == 0 && right == 0 && bottom == 0 {
+        return false;
+    }
+    let width = right - left;
+    let height = bottom - top;
+    if height <= 0 || height > 260 || width > 4096 {
+        return false;
+    }
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw <= 0 || vh <= 0 {
+            return true;
+        }
+        right >= vx - 64 && left <= vx + vw + 64 && bottom >= vy - 64 && top <= vy + vh + 64
+    }
+}
+
+unsafe fn extract_first_rect_from_uia_safearray(
+    psa: *mut windows::Win32::System::Com::SAFEARRAY,
+) -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::System::Ole::{
+        SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
+        SafeArrayUnaccessData,
+    };
+
+    if psa.is_null() {
+        return None;
+    }
+    let mut result = None;
+    if let (Ok(lbound), Ok(ubound)) = (SafeArrayGetLBound(psa, 1), SafeArrayGetUBound(psa, 1)) {
+        let count = (ubound - lbound + 1) as isize;
+        if count >= 4 {
+            let mut data_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            if SafeArrayAccessData(psa, &mut data_ptr).is_ok() && !data_ptr.is_null() {
+                let slice = std::slice::from_raw_parts(data_ptr as *const f64, count as usize);
+                for chunk in slice.chunks_exact(4) {
+                    let (x, y, w, h) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+                    if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && h > 0.0 {
+                        let l = x.round() as i32;
+                        let t = y.round() as i32;
+                        let r = (x + w.max(2.0)).round() as i32;
+                        let b = (y + h.max(12.0)).round() as i32;
+                        if is_valid_screen_caret_rect(l, t, r, b) {
+                            result = Some((l, t, r, b));
+                            break;
+                        }
+                    }
+                }
+                let _ = SafeArrayUnaccessData(psa);
+            }
+        }
+    }
+    let _ = SafeArrayDestroy(psa);
+    result
+}
+
+fn get_focused_text_caret_rect_via_uia() -> Option<(i32, i32, i32, i32)> {
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationTextPattern2,
+        IUIAutomationValuePattern, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
+        UIA_EditControlTypeId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
+    };
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = hr.is_ok();
+        let rect = (|| -> Option<(i32, i32, i32, i32)> {
+            let uia: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let elem = uia.GetFocusedElement().ok()?;
+
+            // 1. Most accurate: IUIAutomationTextPattern2::GetCaretRange
+            if let Ok(tp2) =
+                elem.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+            {
+                let mut is_active = windows::core::BOOL(0);
+                if let Ok(range) = tp2.GetCaretRange(&mut is_active) {
+                    if let Ok(psa) = range.GetBoundingRectangles() {
+                        if let Some(r) = extract_first_rect_from_uia_safearray(psa) {
+                            return Some(r);
+                        }
+                    }
+                }
+            }
+
+            // 2. Fallback: IUIAutomationTextPattern::GetSelection
+            if let Ok(tp) = elem.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            {
+                if let Ok(selection) = tp.GetSelection() {
+                    if selection.Length().unwrap_or(0) > 0 {
+                        if let Ok(range) = selection.GetElement(0) {
+                            if let Ok(psa) = range.GetBoundingRectangles() {
+                                if let Some(r) = extract_first_rect_from_uia_safearray(psa) {
+                                    return Some(r);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Fallback: focused editable control bounding rectangle
+            let ctrl_type = elem.CurrentControlType().ok();
+            let is_text_ctrl = matches!(
+                ctrl_type,
+                Some(t)
+                    if t == UIA_EditControlTypeId
+                        || t == UIA_ComboBoxControlTypeId
+                        || t == UIA_DocumentControlTypeId
+            );
+            let is_editable_value = elem
+                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok()
+                .and_then(|vp| vp.CurrentIsReadOnly().ok())
+                .map(|ro| !ro.as_bool())
+                .unwrap_or(false);
+
+            if is_text_ctrl || is_editable_value {
+                if let Ok(br) = elem.CurrentBoundingRectangle() {
+                    let h = br.bottom - br.top;
+                    let w = br.right - br.left;
+                    if w >= 8 && h >= 8 && h <= 220 {
+                        if is_valid_screen_caret_rect(br.left, br.top, br.right, br.bottom) {
+                            return Some((br.left, br.top, br.right, br.bottom));
+                        }
+                    } else if w >= 16 && h > 220 {
+                        // Large multiline editor without caret range: if cursor is inside, use cursor line.
+                        if let Some((cx, cy)) = get_cursor_pos() {
+                            if cx >= br.left && cx <= br.right && cy >= br.top && cy <= br.bottom {
+                                let l = cx;
+                                let t = (cy - 12).max(br.top);
+                                let r = cx + 2;
+                                let b = (cy + 20).min(br.bottom);
+                                if is_valid_screen_caret_rect(l, t, r, b) {
+                                    return Some((l, t, r, b));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        })();
+
+        if should_uninit {
+            CoUninitialize();
+        }
+        rect
+    }
+}
+
+/// Detect the focused text input caret or text box rectangle in virtual desktop physical coordinates.
+pub fn get_focused_text_caret_rect() -> Option<(i32, i32, i32, i32)> {
+    let _ = try_change_desktop();
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.is_null() {
+            let tid = GetWindowThreadProcessId(fg, null_mut());
+            if tid != 0 {
+                let mut gui: GUITHREADINFO = mem::zeroed();
+                gui.cbSize = mem::size_of::<GUITHREADINFO>() as u32;
+                if GetGUIThreadInfo(tid, &mut gui) != FALSE && !gui.hwndCaret.is_null() {
+                    let rc = gui.rcCaret;
+                    if rc.bottom > rc.top || rc.right > rc.left {
+                        let mut tl = POINT {
+                            x: rc.left,
+                            y: rc.top,
+                        };
+                        let mut br = POINT {
+                            x: rc.right.max(rc.left + 2),
+                            y: rc.bottom.max(rc.top + 18),
+                        };
+                        if ClientToScreen(gui.hwndCaret, &mut tl) != FALSE
+                            && ClientToScreen(gui.hwndCaret, &mut br) != FALSE
+                            && is_valid_screen_caret_rect(tl.x, tl.y, br.x, br.y)
+                        {
+                            return Some((tl.x, tl.y, br.x, br.y));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    get_focused_text_caret_rect_via_uia()
+}
+
 pub fn set_cursor_pos(x: i32, y: i32) -> bool {
     unsafe {
         if SetCursorPos(x, y) == FALSE {

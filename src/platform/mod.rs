@@ -250,6 +250,11 @@ pub fn get_pids_of_process_with_first_arg<S1: AsRef<str>, S2: AsRef<str>>(
     }
 }
 
+#[cfg(not(windows))]
+pub fn get_focused_text_caret_rect() -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
 #[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests {
     use super::*;

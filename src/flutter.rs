@@ -700,6 +700,20 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    fn set_text_caret_rect(&self, rect: TextCaretRect) {
+        self.push_event(
+            "text_caret_rect",
+            &[
+                ("valid", if rect.valid { "true" } else { "false" }),
+                ("left", &rect.left.to_string()),
+                ("top", &rect.top.to_string()),
+                ("right", &rect.right.to_string()),
+                ("bottom", &rect.bottom.to_string()),
+            ],
+            &[],
+        );
+    }
+
     /// unused in flutter, use switch_display or set_peer_info
     fn set_display(&self, _x: i32, _y: i32, _w: i32, _h: i32, _cursor_embedded: bool, _scale: f64) {}
 

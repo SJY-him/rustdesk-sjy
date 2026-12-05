@@ -11,6 +11,7 @@ import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/mobile/widgets/game_keymap_overlay.dart';
 import 'package:flutter_hbb/mobile/widgets/game_keymap_sheets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
+import 'package:flutter_hbb/mobile/widgets/native_virtual_keyboard.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/game_keymap_model.dart';
 import 'package:flutter_hbb/utils/ios_pointer_lock.dart';
@@ -108,6 +109,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   final FocusNode _mobileFocusNode = FocusNode();
   final FocusNode _physicalFocusNode = FocusNode();
   var _showEdit = false; // use soft keyboard
+  bool _showNativeKeyboard = false;
+  Timer? _caretRequeryTimer;
+  Size _remoteViewportSize = Size.zero;
 
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
@@ -148,8 +152,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (isIOS) {
       unawaited(IosPointerLock.instance.attachSession(gFFI).then((_) {
         if (mounted) {
-          unawaited(IosPointerLock.instance
-              .setSoftKeyboardOpen(!gFFI.ffiModel.pi.isSet.value || _showEdit));
+          unawaited(IosPointerLock.instance.setSoftKeyboardOpen(
+              !gFFI.ffiModel.pi.isSet.value ||
+                  _showEdit ||
+                  _showNativeKeyboard));
         }
       }));
     }
@@ -190,8 +196,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     // clipboard-assisted text input. Physical keyboard events are not gated here.
     _waylandKeyboardGateWorker = ever(gFFI.ffiModel.pi.isSet, (bool isSet) {
       if (isIOS) {
-        unawaited(IosPointerLock.instance.setSoftKeyboardOpen(
-            !isSet || _showEdit || gFFI.chatModel.chatWindowOverlayEntry != null));
+        unawaited(IosPointerLock.instance.setSoftKeyboardOpen(!isSet ||
+            _showEdit ||
+            _showNativeKeyboard ||
+            gFFI.chatModel.chatWindowOverlayEntry != null));
       }
       if (isSet) {
         _initWaylandKeyboardGateIfNeeded();
@@ -233,6 +241,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     await gFFI.close();
     _timer?.cancel();
     _iosKeyboardWorkaroundTimer?.cancel();
+    _caretRequeryTimer?.cancel();
+    gFFI.canvasModel.endNativeKeyboard();
     gFFI.dialogManager.dismissAll();
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
         overlays: SystemUiOverlay.values);
@@ -307,8 +317,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   void onSoftKeyboardChanged(bool visible) {
     if (isIOS) {
-      unawaited(IosPointerLock.instance.setSoftKeyboardOpen(
-          visible || gFFI.chatModel.chatWindowOverlayEntry != null));
+      unawaited(IosPointerLock.instance.setSoftKeyboardOpen(visible ||
+          _showNativeKeyboard ||
+          gFFI.chatModel.chatWindowOverlayEntry != null));
     }
     if (!visible) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
@@ -508,17 +519,100 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     });
   }
 
-  Widget _bottomWidget() => _showGestureHelp
-      ? getGestureHelp()
-      : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
-          ? getBottomAppBar()
-          : Offstage());
+  void _openNativeKeyboard() {
+    final allowWaylandKeyboard =
+        mainGetPeerBoolOptionSync(widget.id, kPeerOptionAllowWaylandKeyboard);
+    if (shouldShowWaylandKeyboardPrompt(
+      connectionId: sessionId.toString(),
+      isWaylandPeer: _shouldGateKeyboardForWayland(),
+      allowWaylandKeyboardRemembered: allowWaylandKeyboard,
+    )) {
+      inputModel.keyboardInputAllowed = false;
+      showWaylandKeyboardInputWarningDialog(
+        id: widget.id,
+        connectionId: sessionId.toString(),
+        ffi: gFFI,
+        onEnable: () async {
+          _openNativeKeyboardUnlocked();
+        },
+      );
+      return;
+    }
+    _openNativeKeyboardUnlocked();
+  }
+
+  void _openNativeKeyboardUnlocked() {
+    inputModel.keyboardInputAllowed = true;
+    _timer?.cancel();
+    _caretRequeryTimer?.cancel();
+    _mobileFocusNode.unfocus();
+    final media = MediaQuery.of(context);
+    final viewport =
+        _remoteViewportSize.isEmpty ? media.size : _remoteViewportSize;
+    final estHeight =
+        NativeVirtualKeyboard.estimateHeight(media.size, media.padding.bottom);
+    setState(() {
+      _showEdit = false;
+      _showGestureHelp = false;
+      _showNativeKeyboard = true;
+    });
+    if (isIOS) {
+      unawaited(IosPointerLock.instance.setSoftKeyboardOpen(true));
+    }
+    gFFI.canvasModel.beginNativeKeyboard(
+      keyboardHeight: estHeight,
+      viewportSize: viewport,
+      fallbackRemotePoint: gFFI.cursorModel.offset,
+    );
+  }
+
+  void _closeNativeKeyboard() {
+    if (!_showNativeKeyboard) return;
+    _caretRequeryTimer?.cancel();
+    setState(() => _showNativeKeyboard = false);
+    gFFI.canvasModel.endNativeKeyboard();
+    if (isIOS) {
+      unawaited(IosPointerLock.instance.setSoftKeyboardOpen(
+          !gFFI.ffiModel.pi.isSet.value ||
+              _showEdit ||
+              gFFI.chatModel.chatWindowOverlayEntry != null));
+    }
+  }
+
+  void _toggleNativeKeyboard() {
+    if (_showNativeKeyboard) {
+      _closeNativeKeyboard();
+    } else {
+      _openNativeKeyboard();
+    }
+  }
+
+  void _scheduleCaretRequeryOnCanvasTap(Offset localPosition) {
+    if (!_showNativeKeyboard) return;
+    final remotePoint = gFFI.cursorModel.getRemotePosInRect(localPosition);
+    _caretRequeryTimer?.cancel();
+    _caretRequeryTimer = Timer(const Duration(milliseconds: 160), () {
+      if (!mounted || !_showNativeKeyboard) return;
+      gFFI.canvasModel.requestRemoteTextCaret(
+        fallbackRemotePoint: remotePoint ?? gFFI.cursorModel.offset,
+      );
+    });
+  }
+
+  Widget _bottomWidget() => _showNativeKeyboard
+      ? Offstage()
+      : (_showGestureHelp
+          ? getGestureHelp()
+          : (_showBar && gFFI.ffiModel.pi.displays.isNotEmpty
+              ? getBottomAppBar()
+              : Offstage()));
 
   @override
   Widget build(BuildContext context) {
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
-    final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
+    final showActionButton = !_showNativeKeyboard &&
+        (!_showBar || keyboardIsVisible || _showGestureHelp);
 
     return WillPopScope(
       onWillPop: () async {
@@ -610,29 +704,73 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   gFFI.canvasModel.updateViewStyle();
                                 });
                               }
-                              return Stack(
-                                fit: StackFit.expand,
-                                children: [
-                                  Container(
-                                    color: MyTheme.canvasColor,
-                                    child: (inputModel.isPhysicalMouse.value &&
-                                            !(isIOS &&
-                                                IosPointerLock
-                                                    .instance.isLocked.value))
-                                        ? getBodyForMobile()
-                                        : RawTouchGestureDetectorRegion(
-                                            child: getBodyForMobile(),
-                                            ffi: gFFI,
+                              return LayoutBuilder(
+                                builder: (context, constraints) {
+                                  _remoteViewportSize = constraints.biggest;
+                                  return Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      Listener(
+                                        behavior: HitTestBehavior.translucent,
+                                        onPointerUp: (e) =>
+                                            _scheduleCaretRequeryOnCanvasTap(
+                                                e.localPosition),
+                                        child: Container(
+                                          color: MyTheme.canvasColor,
+                                          child: (inputModel
+                                                      .isPhysicalMouse.value &&
+                                                  !(isIOS &&
+                                                      IosPointerLock.instance
+                                                          .isLocked.value))
+                                              ? getBodyForMobile()
+                                              : RawTouchGestureDetectorRegion(
+                                                  child: getBodyForMobile(),
+                                                  ffi: gFFI,
+                                                ),
+                                        ),
+                                      ),
+                                      if (gFFI.ffiModel.pi.isSet.isTrue &&
+                                          !gFFI.ffiModel.viewOnly &&
+                                          gFFI.ffiModel.keyboard &&
+                                          !gFFI.ffiModel.isPeerAndroid)
+                                        Positioned.fill(
+                                          child: GameKeymapOverlay(ffi: gFFI),
+                                        ),
+                                      if (_showNativeKeyboard &&
+                                          gFFI.ffiModel.pi.isSet.isTrue &&
+                                          !gFFI.ffiModel.viewOnly &&
+                                          gFFI.ffiModel.keyboard &&
+                                          !gFFI.ffiModel.isPeerAndroid)
+                                        Positioned(
+                                          left: 0,
+                                          right: 0,
+                                          bottom: 0,
+                                          child: NativeVirtualKeyboard(
+                                            isMacPeer:
+                                                gFFI.ffiModel.pi.platform ==
+                                                    kPeerPlatformMacOS,
+                                            onEmitKey: (usbHid, down) => gFFI
+                                                .inputModel
+                                                .handleIosRawHardwareKey(
+                                                    usbHid, down),
+                                            onClose: _closeNativeKeyboard,
+                                            onSwitchToSystemKeyboard: () {
+                                              _closeNativeKeyboard();
+                                              openKeyboard();
+                                            },
+                                            onHeightChanged: (h) {
+                                              gFFI.canvasModel
+                                                  .updateNativeKeyboardGeometry(
+                                                keyboardHeight: h,
+                                                viewportSize:
+                                                    constraints.biggest,
+                                              );
+                                            },
                                           ),
-                                  ),
-                                  if (gFFI.ffiModel.pi.isSet.isTrue &&
-                                      !gFFI.ffiModel.viewOnly &&
-                                      gFFI.ffiModel.keyboard &&
-                                      !gFFI.ffiModel.isPeerAndroid)
-                                    Positioned.fill(
-                                      child: GameKeymapOverlay(ffi: gFFI),
-                                    ),
-                                ],
+                                        ),
+                                    ],
+                                  );
+                                },
                               );
                             }),
                           ),
@@ -726,7 +864,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               IconButton(
                                   color: Colors.white,
                                   icon: Icon(Icons.keyboard),
-                                  onPressed: openKeyboard),
+                                  onPressed: _toggleNativeKeyboard),
                               if (bind.mainGetBuildinOption(
                                       key: kOptionHideToolbarKeyboardSettings) !=
                                   'Y')

@@ -43,6 +43,7 @@ import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
 import 'input_model.dart';
 import 'platform_model.dart';
+import 'package:flutter_hbb/models/native_keyboard_model.dart';
 import 'package:flutter_hbb/utils/scale.dart';
 
 import 'package:flutter_hbb/generated_bridge.dart'
@@ -355,6 +356,19 @@ class FfiModel with ChangeNotifier {
         handleCursorId(evt);
       } else if (name == 'cursor_position') {
         await parent.target?.cursorModel.updateCursorPosition(evt, peerId);
+      } else if (name == 'text_caret_rect') {
+        final valid = evt['valid'] == 'true';
+        Rect? caretRect;
+        if (valid) {
+          final left = double.tryParse(evt['left']?.toString() ?? '');
+          final top = double.tryParse(evt['top']?.toString() ?? '');
+          final right = double.tryParse(evt['right']?.toString() ?? '');
+          final bottom = double.tryParse(evt['bottom']?.toString() ?? '');
+          if (left != null && top != null && right != null && bottom != null) {
+            caretRect = Rect.fromLTRB(left, top, right, bottom);
+          }
+        }
+        parent.target?.canvasModel.onNativeKeyboardTextCaretRect(caretRect);
       } else if (name == 'clipboard') {
         Clipboard.setData(ClipboardData(text: evt['content']));
       } else if (name == 'permission') {
@@ -2282,6 +2296,15 @@ class CanvasModel with ChangeNotifier {
   Offset? _offsetBeforeMobileSoftKeyboard;
   double? _scaleBeforeMobileSoftKeyboard;
 
+  // Native virtual keyboard canvas avoidance & restore state
+  bool _nativeKeyboardActive = false;
+  Offset? _offsetBeforeNativeKeyboard;
+  double? _scaleBeforeNativeKeyboard;
+  double _nativeKeyboardHeight = 0.0;
+  Size _nativeKeyboardViewportSize = Size.zero;
+  Offset? _nativeKeyboardFallbackPoint;
+  Rect? _lastNativeKeyboardCaretRect;
+
   // `isMobileCanvasChanged` is used to avoid canvas reset when changing the input method
   // after showing the soft keyboard.
   bool isMobileCanvasChanged = false;
@@ -2443,6 +2466,11 @@ class CanvasModel with ChangeNotifier {
       }
     }
     _resetCanvasOffset(displayWidth, displayHeight);
+    if (_nativeKeyboardActive) {
+      _offsetBeforeNativeKeyboard = Offset(_x, _y);
+      _scaleBeforeNativeKeyboard = _scale;
+      _applyNativeKeyboardAvoidanceInternal(notify: false);
+    }
     final overflow = _x < 0 || y < 0;
     if (_imageOverflow.value != overflow) {
       _imageOverflow.value = overflow;
@@ -2785,6 +2813,13 @@ class CanvasModel with ChangeNotifier {
     _timerMobileRestoreCanvasOffset?.cancel();
     _offsetBeforeMobileSoftKeyboard = null;
     _scaleBeforeMobileSoftKeyboard = null;
+    _nativeKeyboardActive = false;
+    _offsetBeforeNativeKeyboard = null;
+    _scaleBeforeNativeKeyboard = null;
+    _nativeKeyboardHeight = 0.0;
+    _nativeKeyboardViewportSize = Size.zero;
+    _nativeKeyboardFallbackPoint = null;
+    _lastNativeKeyboardCaretRect = null;
   }
 
   updateScrollPercent() {
@@ -2836,6 +2871,118 @@ class CanvasModel with ChangeNotifier {
       _scaleBeforeMobileSoftKeyboard = null;
       notifyListeners();
     });
+  }
+
+  bool get isNativeKeyboardActive => _nativeKeyboardActive;
+
+  void beginNativeKeyboard({
+    required double keyboardHeight,
+    required Size viewportSize,
+    Offset? fallbackRemotePoint,
+  }) {
+    if (!_nativeKeyboardActive) {
+      _offsetBeforeNativeKeyboard = Offset(_x, _y);
+      _scaleBeforeNativeKeyboard = _scale;
+      _nativeKeyboardActive = true;
+    }
+    _nativeKeyboardHeight = keyboardHeight;
+    _nativeKeyboardViewportSize = viewportSize;
+    _nativeKeyboardFallbackPoint = fallbackRemotePoint;
+    _lastNativeKeyboardCaretRect = null;
+    _applyNativeKeyboardAvoidanceInternal(notify: true);
+    requestRemoteTextCaret();
+  }
+
+  void updateNativeKeyboardGeometry({
+    required double keyboardHeight,
+    required Size viewportSize,
+  }) {
+    if (!_nativeKeyboardActive) return;
+    if ((_nativeKeyboardHeight - keyboardHeight).abs() < 1.0 &&
+        (_nativeKeyboardViewportSize.width - viewportSize.width).abs() < 1.0 &&
+        (_nativeKeyboardViewportSize.height - viewportSize.height).abs() < 1.0) {
+      return;
+    }
+    _nativeKeyboardHeight = keyboardHeight;
+    _nativeKeyboardViewportSize = viewportSize;
+    _applyNativeKeyboardAvoidanceInternal(notify: true);
+  }
+
+  void requestRemoteTextCaret({Offset? fallbackRemotePoint}) {
+    if (!_nativeKeyboardActive) return;
+    if (fallbackRemotePoint != null) {
+      _nativeKeyboardFallbackPoint = fallbackRemotePoint;
+    }
+    unawaited(bind.sessionSetFlutterOption(
+      sessionId: sessionId,
+      k: '__query_text_caret__',
+      v: '',
+    ));
+  }
+
+  void onNativeKeyboardTextCaretRect(Rect? caretRemoteRect) {
+    if (!_nativeKeyboardActive) return;
+    _lastNativeKeyboardCaretRect = caretRemoteRect;
+    _applyNativeKeyboardAvoidanceInternal(notify: true);
+  }
+
+  void _applyNativeKeyboardAvoidanceInternal({required bool notify}) {
+    final baseOffset = _offsetBeforeNativeKeyboard;
+    if (!_nativeKeyboardActive || baseOffset == null) return;
+
+    Rect? targetRect = _lastNativeKeyboardCaretRect;
+    if (targetRect == null) {
+      final pt = _nativeKeyboardFallbackPoint ?? parent.target?.cursorModel.offset;
+      if (pt != null) {
+        targetRect = Rect.fromLTRB(pt.dx - 2, pt.dy - 18, pt.dx + 2, pt.dy + 18);
+      }
+    }
+    if (targetRect == null) return;
+
+    final displayRect = parent.target?.ffiModel.rect;
+    final displayOrigin =
+        displayRect != null ? Offset(displayRect.left, displayRect.top) : Offset.zero;
+    final viewport = _nativeKeyboardViewportSize.isEmpty
+        ? getSize()
+        : _nativeKeyboardViewportSize;
+
+    final next = computeNativeKeyboardAvoidanceOffset(
+      baseOffset: baseOffset,
+      scale: _scale,
+      displayOrigin: displayOrigin,
+      viewportSize: viewport,
+      keyboardHeight: _nativeKeyboardHeight,
+      adjustY: getAdjustY(),
+      targetRemoteRect: targetRect,
+    );
+    if ((next.dx - _x).abs() > 0.5 || (next.dy - _y).abs() > 0.5) {
+      _x = next.dx;
+      _y = next.dy;
+      if (notify) {
+        notifyListeners();
+      }
+    }
+  }
+
+  void endNativeKeyboard() {
+    if (!_nativeKeyboardActive) return;
+    _nativeKeyboardActive = false;
+    final targetOffset = _offsetBeforeNativeKeyboard;
+    final targetScale = _scaleBeforeNativeKeyboard;
+    _offsetBeforeNativeKeyboard = null;
+    _scaleBeforeNativeKeyboard = null;
+    _nativeKeyboardHeight = 0.0;
+    _nativeKeyboardViewportSize = Size.zero;
+    _nativeKeyboardFallbackPoint = null;
+    _lastNativeKeyboardCaretRect = null;
+    if (targetOffset != null) {
+      _x = targetOffset.dx;
+      _y = targetOffset.dy;
+    }
+    if (targetScale != null) {
+      _scale = targetScale;
+    }
+    notifyListeners();
   }
 
   // mobile only

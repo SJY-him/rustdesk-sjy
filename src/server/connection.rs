@@ -4172,6 +4172,35 @@ impl Connection {
                             }
                         }
                     }
+                    Some(misc::Union::QueryTextCaret(_)) => {
+                        if self.is_remote() && self.peer_keyboard_enabled() {
+                            let rect = tokio::task::spawn_blocking(
+                                crate::platform::get_focused_text_caret_rect,
+                            )
+                            .await
+                            .ok()
+                            .flatten();
+                            let mut misc = Misc::new();
+                            let caret = match rect {
+                                Some((left, top, right, bottom)) => TextCaretRect {
+                                    valid: true,
+                                    left,
+                                    top,
+                                    right,
+                                    bottom,
+                                    ..Default::default()
+                                },
+                                None => TextCaretRect {
+                                    valid: false,
+                                    ..Default::default()
+                                },
+                            };
+                            misc.set_text_caret_rect(caret);
+                            let mut msg_out = Message::new();
+                            msg_out.set_misc(misc);
+                            self.send(msg_out).await;
+                        }
+                    }
                     _ => {}
                 },
                 Some(message::Union::AudioFrame(frame)) => {
@@ -6384,6 +6413,8 @@ impl Connection {
             Some(misc::Union::ChangeResolution(_)) => "misc.change_resolution",
             Some(misc::Union::ChangeDisplayResolution(_)) => "misc.change_display_resolution",
             Some(misc::Union::MessageQuery(_)) => "misc.message_query",
+            Some(misc::Union::QueryTextCaret(_)) => "misc.query_text_caret",
+            Some(misc::Union::TextCaretRect(_)) => "misc.text_caret_rect",
             Some(misc::Union::FollowCurrentDisplay(_)) => "misc.follow_current_display",
             Some(misc::Union::SwitchSidesRequest(_)) => "misc.switch_sides_request",
             Some(_) => "misc.other",
